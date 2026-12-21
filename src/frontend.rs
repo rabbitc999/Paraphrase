@@ -12,6 +12,8 @@ use std::process::{Command, Stdio};
 use crate::config::Config;
 use crate::symbols::{self, SymbolTable};
 
+/// 词法单元类别：关键字、标识符、数字、普通/格式化字符串、运算符、
+/// 注释、换行、缩进、反缩进与文件结束。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
     Kw,
@@ -28,6 +30,7 @@ pub enum TokenKind {
 }
 
 impl TokenKind {
+    /// 返回用于 Token 流展示的短标签（如 `KW`、`IDENT`、`OP`）。
     pub fn label(self) -> &'static str {
         match self {
             TokenKind::Kw => "KW",
@@ -45,6 +48,7 @@ impl TokenKind {
     }
 }
 
+/// 一个词法单元：`kind` 类别、`text` 词素、`line`/`col` 为 1 基的行列位置。
 #[derive(Clone, Debug)]
 pub struct Token {
     pub kind: TokenKind,
@@ -53,6 +57,7 @@ pub struct Token {
     pub col: usize,
 }
 
+/// 一条诊断信息：`line`/`col` 为位置，`message` 为说明。
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
     pub line: usize,
@@ -61,11 +66,14 @@ pub struct Diagnostic {
 }
 
 impl Diagnostic {
+    /// 渲染为 `python:行:列: error: 说明` 形式，供反馈给模型时的统一格式。
     pub fn render(&self) -> String {
         format!("python:{}:{}: error: {}", self.line, self.col, self.message)
     }
 }
 
+/// 前端分析结果：`tokens` 全部词法单元，`line_count` 行数，
+/// `token_count` 有效 Token 数（不含注释/换行/缩进等），`symbol_table` 符号表。
 #[derive(Clone, Debug, Default)]
 pub struct FrontendOutput {
     pub tokens: Vec<Token>,
@@ -86,6 +94,10 @@ const MULTI_OPS: &[&str] = &[
     "%=", "&=", "|=", "^=", "**", "//", "<<", ">>", "@=",
 ];
 
+/// Rust 词法分析器：把字符流切分为 Token，并在行首生成缩进/反缩进。
+///
+/// `chars` 为字符数组，`pos`/`line`/`col` 为当前游标，`indents` 为缩进宽度栈，
+/// `depth` 为当前括号嵌套深度（括号内的换行不产生缩进）。
 struct Lexer {
     chars: Vec<char>,
     pos: usize,
@@ -96,6 +108,7 @@ struct Lexer {
 }
 
 impl Lexer {
+    /// 由源码 `source` 创建词法分析器，行列从 1 开始，初始缩进宽度为 0。
     fn new(source: &str) -> Self {
         Self {
             chars: source.chars().collect(),
@@ -107,18 +120,22 @@ impl Lexer {
         }
     }
 
+    /// 是否已消费完所有字符。
     fn eof(&self) -> bool {
         self.pos >= self.chars.len()
     }
 
+    /// 查看当前字符但不移动游标。
     fn peek(&self) -> Option<char> {
         self.chars.get(self.pos).copied()
     }
 
+    /// 查看下一个字符但不移动游标（用于识别三引号、双字符运算符等）。
     fn peek2(&self) -> Option<char> {
         self.chars.get(self.pos + 1).copied()
     }
 
+    /// 消费并返回当前字符，同时更新行列（换行时列归 1）。
     fn bump(&mut self) -> Option<char> {
         let c = self.peek()?;
         self.pos += 1;
@@ -131,6 +148,7 @@ impl Lexer {
         Some(c)
     }
 
+    /// 在当前位置构造一条诊断，位置取当前行列。
     fn diag(&self, message: impl Into<String>) -> Diagnostic {
         Diagnostic {
             line: self.line,
@@ -139,6 +157,7 @@ impl Lexer {
         }
     }
 
+    /// 判断当前行剩余部分是否为空白或注释行（这类行不产生缩进 Token）。
     fn line_is_blank_or_comment(&self) -> bool {
         let mut i = self.pos;
         while i < self.chars.len() {
@@ -154,12 +173,17 @@ impl Lexer {
         true
     }
 
+    /// 在行首计算缩进宽度并生成 `Indent` / `Dedent` Token。
+    ///
+    /// `tokens` 为输出 Token 列表，`errors` 用于报告“反缩进不匹配”。
+    /// Tab 按 8 列计算；空白/注释行直接跳过。
     fn handle_indent(&mut self, tokens: &mut Vec<Token>, errors: &mut Vec<Diagnostic>) {
         if self.line_is_blank_or_comment() {
             return;
         }
         let mut width = 0usize;
         while matches!(self.peek(), Some(' ') | Some('\t')) {
+            // Tab 按 8 个空格宽度计入，与常见编辑器/Python 默认一致。
             width += if self.bump() == Some('\t') { 8 } else { 1 };
         }
         let top = *self.indents.last().unwrap_or(&0);
@@ -187,11 +211,16 @@ impl Lexer {
         }
     }
 
+    /// 读取一个字符串字面量（含前缀 `r`/`b`/`f` 与三引号形式）。
+    ///
+    /// `prefix` 为已消费的字母前缀。返回对应的 `String`/`FStr` Token；
+    /// 未闭合字符串（含 EOF）时返回起始位置上的诊断。
     fn read_string(&mut self, prefix: String) -> Result<Token, Diagnostic> {
         let start_line = self.line;
         let start_col = self.col;
         let quote = self.peek().unwrap();
         let triple = self.peek2() == Some(quote);
+        // raw 字符串不处理反斜杠转义，f 字符串单独归类为 FStr。
         let raw = prefix.to_ascii_lowercase().contains('r');
         let is_f = prefix.to_ascii_lowercase().contains('f');
         if triple {
@@ -214,11 +243,13 @@ impl Lexer {
             }
             let c = self.bump().unwrap();
             body.push(c);
+            // 非 raw 字符串中反斜杠转义下一个字符，避免误把 `\"` 当结束引号。
             if c == '\\' && !raw && !self.eof() {
                 body.push(self.bump().unwrap());
                 continue;
             }
             if c == quote {
+                // 三引号需连续三个相同引号才闭合。
                 if triple {
                     if self.peek() == Some(quote) && self.peek2() == Some(quote) {
                         body.push(self.bump().unwrap());
@@ -239,13 +270,18 @@ impl Lexer {
     }
 }
 
-/// Lex the source into tokens. Lexical errors are returned alongside tokens.
+/// 对 `source` 做词法分析，返回 `(Token 列表, 词法诊断列表)`。
+///
+/// 逐字符扫描：处理行首缩进、空白、反斜杠续行、注释、换行、标识符/前缀字符串、
+/// 数字、字符串与运算符（含多字符运算符）。括号不匹配等词法错误记入诊断，
+/// 但不中断扫描，便于一次报告多个问题。末尾补 `Eof` Token 并闭合所有缩进。
 pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     let mut lx = Lexer::new(source);
     let mut tokens = Vec::new();
     let mut errors = Vec::new();
 
     while !lx.eof() {
+        // 仅在行首且不在括号内处理缩进，括号内的换行不产生缩进 Token。
         if lx.col == 1 && lx.depth == 0 {
             lx.handle_indent(&mut tokens, &mut errors);
         }
@@ -259,6 +295,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             lx.bump();
             continue;
         }
+        // 反斜杠 + 换行是显式续行，两者一并吞掉。
         if c == '\\' && lx.peek2() == Some('\n') {
             lx.bump();
             lx.bump();
@@ -280,6 +317,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         if c.is_ascii_alphabetic() || c == '_' {
             let mut prefix = String::new();
             let mut probe = lx.pos;
+            // 先探测最多 3 个字母的字符串前缀（r/u/b/f 的组合），再决定是否按字符串解析。
             while probe < lx.chars.len() && prefix.len() < 3 {
                 let ch = lx.chars[probe];
                 if matches!(ch, 'r' | 'R' | 'u' | 'U' | 'b' | 'B' | 'f' | 'F') {
@@ -311,6 +349,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             tokens.push(Token { kind, text, line, col });
             continue;
         }
+        // 数字以 ASCII 数字开头，或以点开头且后跟数字（如 `.5`）。
         if c.is_ascii_digit() || (c == '.' && lx.peek2().map(|n| n.is_ascii_digit()).unwrap_or(false)) {
             let mut text = String::new();
             while let Some(ch) = lx.peek() {
@@ -319,6 +358,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
                 } else if matches!(ch, '+' | '-')
                     && text.chars().last().map(|p| p == 'e' || p == 'E').unwrap_or(false)
                 {
+                    // 科学计数法的指数符号（如 1e-3）属于同一个数字 Token。
                     text.push(lx.bump().unwrap());
                 } else {
                     break;
@@ -336,6 +376,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         }
 
         let mut op = c.to_string();
+        // 优先匹配最长的多字符运算符，避免把 `**=` 拆成多个 `*`。
         for candidate in MULTI_OPS {
             let candidate_chars: Vec<char> = candidate.chars().collect();
             if lx.chars[lx.pos..].iter().take(candidate_chars.len()).copied().eq(candidate_chars) {
@@ -360,6 +401,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         tokens.push(Token { kind: TokenKind::Op, text: op, line, col });
     }
 
+    // 文件结束时把所有尚未闭合的缩进层级补上 Dedent。
     while lx.indents.len() > 1 {
         lx.indents.pop();
         tokens.push(Token {
@@ -369,6 +411,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             col: 1,
         });
     }
+    // 到文末括号深度仍不为 0，说明存在未闭合括号。
     if lx.depth != 0 {
         errors.push(Diagnostic { line: lx.line, col: lx.col, message: "括号未闭合".into() });
     }
@@ -376,7 +419,11 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
     (tokens, errors)
 }
 
-/// Strict grammar gate: CPython's own parser is the authority for Python syntax.
+/// 严格文法检查：以 CPython 自带的 `ast.parse` 作为 Python 语法的权威裁判。
+///
+/// `source` 为待检查源码（经 stdin 传入），`python` 为解释器路径。
+/// 语法正确返回 `Ok(())`；解释器无法启动、等待失败或解析报错时返回
+/// `Vec<Diagnostic>`，其中包含从 stderr 提取的错误行号与摘要。
 pub fn grammar_check(source: &str, python: &str) -> Result<(), Vec<Diagnostic>> {
     let mut child = match Command::new(python)
         .arg("-c")
@@ -412,6 +459,7 @@ pub fn grammar_check(source: &str, python: &str) -> Result<(), Vec<Diagnostic>> 
         return Ok(());
     }
     let stderr = String::from_utf8_lossy(&output.stderr).to_string();
+    // 从 stderr 中形如 `line 3` 的片段提取出错行号，缺省为 1。
     let mut line = 1usize;
     for part in stderr.split_whitespace() {
         if part == "line" {
@@ -423,6 +471,7 @@ pub fn grammar_check(source: &str, python: &str) -> Result<(), Vec<Diagnostic>> 
             break;
         }
     }
+    // 从后往前找含 `Error` 的一行作为错误摘要，避免整段 traceback 干扰。
     let message = stderr
         .lines()
         .rev()
@@ -437,8 +486,14 @@ pub fn grammar_check(source: &str, python: &str) -> Result<(), Vec<Diagnostic>> 
     }])
 }
 
+/// 完整前端分析流程：词法分析 -> 严格文法检查 -> 可选符号分析。
+///
+/// `source` 为 Python 源码，`cfg` 提供解释器，`symbols_enabled` 控制是否做名字绑定分析。
+/// 返回 `FrontendOutput`（含 Token、行数、有效 Token 数与符号表）；
+/// 任一阶段产生错误即返回诊断列表，不会进入后续的 AI 请求。
 pub fn analyze(source: &str, cfg: &Config, symbols_enabled: bool) -> Result<FrontendOutput, Vec<Diagnostic>> {
     let (tokens, mut errors) = lex(source);
+    // 词法已出错时不再启动 Python 进程做文法检查。
     if errors.is_empty() {
         if let Err(mut strict) = grammar_check(source, &cfg.python) {
             errors.append(&mut strict);
@@ -452,6 +507,7 @@ pub fn analyze(source: &str, cfg: &Config, symbols_enabled: bool) -> Result<Fron
     } else {
         SymbolTable::default()
     };
+    // 符号诊断中只有 error 级别会阻断，warning 仅作为提示写入提示词。
     let fatal: Vec<Diagnostic> = symbol_table
         .diagnostics
         .iter()
@@ -465,6 +521,7 @@ pub fn analyze(source: &str, cfg: &Config, symbols_enabled: bool) -> Result<Fron
     if !fatal.is_empty() {
         return Err(fatal);
     }
+    // 有效 Token 数不计注释、换行、EOF 与缩进/反缩进。
     let token_count = tokens
         .iter()
         .filter(|t| !matches!(t.kind, TokenKind::Comment | TokenKind::Newline | TokenKind::Eof | TokenKind::Indent | TokenKind::Dedent))
@@ -477,6 +534,7 @@ pub fn analyze(source: &str, cfg: &Config, symbols_enabled: bool) -> Result<Fron
     })
 }
 
+/// 给 `source` 每行加上 4 位宽的行号前缀（`   1 | ...`），便于模型引用行号。
 pub fn numbered_source(source: &str) -> String {
     source
         .lines()
@@ -486,15 +544,23 @@ pub fn numbered_source(source: &str) -> String {
         .join("\n")
 }
 
+/// 把前端结果中的有效 Token 渲染为 `类别 行:列 词素` 的文本行。
 pub fn render_tokens(out: &FrontendOutput) -> String {
     out.tokens
         .iter()
+        // 与 token_count 保持一致，过滤掉非语义 Token。
         .filter(|t| !matches!(t.kind, TokenKind::Comment | TokenKind::Newline | TokenKind::Eof | TokenKind::Indent | TokenKind::Dedent))
         .map(|t| format!("{:<7} {:>4}:{:<3} {}", t.kind.label(), t.line, t.col, t.text))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
+/// 组装发给 AI 的用户请求（不含系统提示词）。
+///
+/// `source` 为带转译的 Python 源码，`out` 为前端分析结果，
+/// `module_section` 为可选的本地模块章节，`oracle_section` 为可选的源程序参考输出章节。
+/// 返回按“源码 -> Token 流 -> 绑定表 -> 模块 -> 参考输出 -> 指令”顺序拼接的文本；
+/// 始终以源码语义为准，其余作为辅助信息。
 pub fn build_request(
     source: &str,
     out: &FrontendOutput,
@@ -517,6 +583,7 @@ pub fn build_request(
         render_tokens(out)
     ));
     let bindings = symbols::render_bindings(&out.symbol_table);
+    // 可选章节仅在非空时加入，避免给模型发送空标题。
     if !bindings.is_empty() {
         parts.push(bindings);
     }

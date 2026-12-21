@@ -4,10 +4,16 @@
 use crate::config::Config;
 use std::path::PathBuf;
 
+/// 从源码中提取被导入的模块名（去重，保持出现顺序）。
+///
+/// `source` 为 Python 源码；同时识别 `import x` 与 `from x import y`，
+/// 按逗号/空格/分号/点切分取第一个有效名字。返回模块名列表。
+/// 这是基于文本的宽松解析，不追求覆盖 Python 的全部导入语法。
 pub fn parse_imports(source: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in source.lines() {
         let trimmed = line.trim();
+        // `from x import y` 只关心被导入的模块 `x`，故取第一个词。
         let rest = if let Some(r) = trimmed.strip_prefix("import ") {
             r
         } else if let Some(r) = trimmed.strip_prefix("from ") {
@@ -20,6 +26,7 @@ pub fn parse_imports(source: &str) -> Vec<String> {
             .next()
             .unwrap_or("")
             .trim();
+        // 去重：同一模块只需向模型展示一次。
         if !name.is_empty() && !out.iter().any(|n| n == name) {
             out.push(name.to_string());
         }
@@ -27,6 +34,10 @@ pub fn parse_imports(source: &str) -> Vec<String> {
     out
 }
 
+/// 在 `paths` 搜索目录下定位模块 `name` 的本地源码。
+///
+/// 依次尝试 `name.py` 与包入口 `name/__init__.py`，返回第一个存在的文件路径，
+/// 找不到则返回 `None`。
 fn locate(name: &str, paths: &[PathBuf]) -> Option<PathBuf> {
     let rel = PathBuf::from(format!("{name}.py"));
     let package = PathBuf::from(name).join("__init__.py");
@@ -40,6 +51,9 @@ fn locate(name: &str, paths: &[PathBuf]) -> Option<PathBuf> {
     None
 }
 
+/// 扫描源码中顶层可见的 `def` / `class` / `async def` 名字。
+///
+/// 返回找到的符号名列表；这里只做文本匹配，不做语义分析。
 fn visible_symbols(source: &str) -> Vec<String> {
     source
         .lines()
@@ -58,6 +72,10 @@ fn visible_symbols(source: &str) -> Vec<String> {
         .collect()
 }
 
+/// 构造提示词中的“导入的本地模块与可见符号”章节。
+///
+/// `source` 为待转译源码，`cfg` 提供开关与模块搜索路径。若功能关闭或无导入则返回空串；
+/// 否则为每个能定位到的模块附上可见符号与源码，定位不到的按标准库说明。无副作用。
 pub fn build_module_section(source: &str, cfg: &Config) -> String {
     if !cfg.modules_enabled {
         return String::new();
@@ -91,7 +109,8 @@ pub fn build_module_section(source: &str, cfg: &Config) -> String {
         }
     }
     if loaded == 0 && imports.len() == 1 {
-        // Keep the section so the model knows an import was seen.
+        // 即使没有找到任何本地源码也保留章节标题，让模型知道源码里出现过 import。
+        // 该分支刻意留空：章节文本已在上方累积。
     }
     s
 }

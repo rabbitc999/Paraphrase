@@ -9,8 +9,11 @@ use std::collections::HashMap;
 
 use crate::frontend::{Token, TokenKind};
 
+// 单条提示词中最多渲染的绑定条数，防止表格过长挤占上下文窗口。
 const MAX_RENDERED: usize = 240;
 
+/// 一条名字绑定记录：`name` 标识符，`target` 指向的声明 ID，
+/// `scope` 所在作用域路径，`line` 行号，`role` 为 `decl` 或 `use`。
 #[derive(Clone, Debug)]
 pub struct Binding {
     pub name: String,
@@ -21,6 +24,8 @@ pub struct Binding {
     pub role: &'static str,
 }
 
+/// 一条符号分析提示：`line`/`col` 为位置，`message` 为说明，
+/// `severity` 为 `warning` 或 `error`（仅 error 会阻断流程）。
 #[derive(Clone, Debug)]
 pub struct SymbolDiagnostic {
     pub line: usize,
@@ -29,12 +34,15 @@ pub struct SymbolDiagnostic {
     pub severity: &'static str, // "warning" | "error"
 }
 
+/// 符号表：收集到的全部 `bindings` 与 `diagnostics`。
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
     pub bindings: Vec<Binding>,
     pub diagnostics: Vec<SymbolDiagnostic>,
 }
 
+/// 一个词法作用域：`kind`/`name` 描述类型与名字，`path` 为唯一路径，
+/// `decls` 为该层声明的名字到声明 ID 的映射。
 #[derive(Clone, Debug)]
 struct Scope {
     #[allow(dead_code)]
@@ -46,6 +54,7 @@ struct Scope {
 }
 
 impl Scope {
+    /// 创建模块级（最外层）作用域，路径为 `module`。
     fn module() -> Self {
         Self {
             kind: "module".into(),
@@ -55,7 +64,12 @@ impl Scope {
         }
     }
 
+    /// 由当前作用域派生子作用域。
+    ///
+    /// `kind` 为 `def`/`class` 等类型，`name` 为空时用 `<kind index>` 兜底命名，
+    /// `index` 参与去重命名；子作用域路径拼接在父路径之后。
     fn child(&self, kind: &str, name: &str, index: usize) -> Self {
+        // 匿名作用域（如 lambda/推导式）用序号生成可区分的标签。
         let label = if name.is_empty() { format!("<{kind}{index}>") } else { name.to_string() };
         Self {
             kind: kind.to_string(),
@@ -65,6 +79,7 @@ impl Scope {
         }
     }
 
+    /// 在本层查找 `name` 对应的声明 ID，找到返回其克隆，否则 `None`。
     fn resolve(&self, name: &str) -> Option<String> {
         self.decls.get(name).cloned()
     }
@@ -82,10 +97,12 @@ const BUILTINS: &[&str] = &[
     "KeyError", "IndexError", "RuntimeError", "StopIteration", "OSError", "SystemExit", "BaseException",
 ];
 
+/// 判断 `name` 是否属于内置名字表 `BUILTINS`。
 fn is_builtin(name: &str) -> bool {
     BUILTINS.contains(&name)
 }
 
+/// 判断 `text` 是否为赋值类运算符（含复合赋值），用于识别声明位置。
 fn is_assign_op(text: &str) -> bool {
     matches!(
         text,
@@ -93,9 +110,11 @@ fn is_assign_op(text: &str) -> bool {
     )
 }
 
-/// Detect tuple unpacking like `a, b = ...` by looking ahead on the same line
-/// at bracket depth zero. Stops at function-call parentheses so `f(a, b=1)`
-/// is not mistaken for an assignment.
+/// 检测形如 `a, b = ...` 的（元组解包）赋值：从 `start` 起向前查看同一行、
+/// 括号深度为 0 处是否出现赋值运算符。
+///
+/// `tokens` 为词法单元序列，`start` 为待判定标识符的下标。遇到函数调用的
+/// 括号会提升深度，因此 `f(a, b=1)` 不会被误判为赋值；返回是否存在赋值。
 fn assignment_ahead(tokens: &[Token], start: usize) -> bool {
     let line = tokens[start].line;
     let mut depth = 0i32;
@@ -121,6 +140,10 @@ fn assignment_ahead(tokens: &[Token], start: usize) -> bool {
     false
 }
 
+/// 从 `start` 起收集函数/方法的参数名。
+///
+/// `tokens` 为词法单元序列。通过括号深度限定只取第一层括号内的标识符，
+/// 跳过 `obj.attr` 形式的属性名并去重；返回参数名列表。
 fn collect_params(tokens: &[Token], start: usize) -> Vec<String> {
     let mut params = Vec::new();
     let mut depth = 0i32;
@@ -131,13 +154,16 @@ fn collect_params(tokens: &[Token], start: usize) -> Vec<String> {
             depth += 1;
         } else if tok.kind == TokenKind::Op && tok.text == ")" {
             depth -= 1;
+            // 右括号使深度归零，说明参数列表结束。
             if depth <= 0 {
                 break;
             }
         } else if tok.kind == TokenKind::Op && tok.text == ":" && depth == 0 {
+            // 遇到签名结尾的冒号即停止。
             break;
         } else if tok.kind == TokenKind::Ident && depth == 1 {
             let prev = if i > 0 { tokens[i - 1].text.as_str() } else { "" };
+            // 排除属性访问中的名字（前一个 token 是点），并去重。
             if prev != "." && !params.iter().any(|p| p == &tok.text) {
                 params.push(tok.text.clone());
             }
@@ -147,8 +173,15 @@ fn collect_params(tokens: &[Token], start: usize) -> Vec<String> {
     params
 }
 
+/// 对词法单元序列做名字绑定与作用域分析。
+///
+/// `tokens` 为 `frontend::lex` 的输出（假定源码已通过语法检查）。逐 token 扫描，
+/// 处理缩进/反缩进对应的作用域进出、函数/类/参数/lambda 参数/导入/循环目标等声明，
+/// 以及普通使用时的由内向外解析。返回 `SymbolTable`；
+/// 未声明名字与重复声明只记提示，不会阻断流程。
 pub fn analyze(tokens: &[Token]) -> SymbolTable {
     let mut table = SymbolTable::default();
+    // scopes / scope_indents / indent_stack 分别维护作用域栈、各作用域缩进与所有缩进层级。
     let mut scopes = vec![Scope::module()];
     let mut scope_indents = vec![0usize];
     let mut indent_stack = vec![0usize];
@@ -165,10 +198,12 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
             TokenKind::Indent => {
                 let indent = tok.col.saturating_sub(1);
                 indent_stack.push(indent);
+                // 缩进意味着进入一个新的函数/类体：创建子作用域并登记参数。
                 if let Some((kind, name, params)) = pending.take() {
                     let parent = scopes.last().unwrap().clone();
                     let mut child = parent.child(&kind, &name, scope_indents.len());
                     for param in params {
+                        // 声明 ID 形如 param#作用域路径#参数名，便于在提示词中消歧。
                         let decl = format!("param#{}#{}", child.path, param);
                         child.decls.insert(param.clone(), decl.clone());
                         table.bindings.push(Binding {
@@ -186,6 +221,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
             TokenKind::Dedent => {
                 indent_stack.pop();
                 let level = *indent_stack.last().unwrap_or(&0);
+                // 反缩进到某一层级时，弹出所有缩进更深的嵌套作用域（至少保留模块层）。
                 while scope_indents.len() > 1
                     && scopes.len() > 1
                     && *scope_indents.last().unwrap_or(&0) > level
@@ -194,6 +230,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
                     scopes.pop();
                 }
             }
+            // 换行、注释与 EOF 不参与绑定分析。
             TokenKind::Newline | TokenKind::Comment | TokenKind::Eof => continue,
             _ => {}
         }
@@ -205,6 +242,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
             match text {
                 "(" | "[" | "{" => paren_depth += 1,
                 ")" | "]" | "}" => paren_depth -= 1,
+                // 括号外的冒号标志函数签名结束，之后可继续解析参数之外的标识符。
                 ":" if paren_depth == 0 => in_signature = false,
                 _ => {}
             }
@@ -252,6 +290,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         if tok.kind != TokenKind::Ident {
             continue;
         }
+        // 签名中的标识符与属性名（前一个 token 是点）都不作为独立名字处理。
         if in_signature || prev_text == "." {
             continue;
         }
@@ -259,7 +298,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         let name = text.to_string();
 
         if let Some(kind) = expect_def_name.take() {
-            // `def` / `class` name is a declaration in the current scope.
+            // `def` / `class` 的名字是当前作用域中的一条声明。
             let scope = scopes.last_mut().unwrap();
             let decl = format!("{}#{}#{}", if kind == "def" { "func" } else { "class" }, scope.path, name);
             if scope.decls.insert(name.clone(), decl.clone()).is_some() {
@@ -302,6 +341,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         if import_mode {
             import_mode = false;
             let scope = scopes.last_mut().unwrap();
+            // 导入进来的名字也登记为声明，避免被误报为未定义。
             let decl = format!("import#{}#{}", scope.path, name);
             scope.decls.insert(name.clone(), decl.clone());
             table.bindings.push(Binding {
@@ -316,6 +356,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
 
         if assignment_ahead(tokens, i) {
             let scope = scopes.last_mut().unwrap();
+            // 赋值目标：已有声明则复用其 ID，否则新建 local# 声明。
             let decl = scope
                 .decls
                 .get(&name)
@@ -342,8 +383,10 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         }
         let target = match target {
             Some(t) => t,
+            // 内置名字直接标为 builtin#，不算未声明。
             None if is_builtin(&name) => format!("builtin#{name}"),
             None => {
+                // 未解析的名字仅为提示（可能是内建、外部注入或动态绑定），不阻断流程。
                 table.diagnostics.push(SymbolDiagnostic {
                     line: tok.line,
                     col: tok.col,
@@ -366,6 +409,10 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
     table
 }
 
+/// 把符号表渲染为提示词中的“符号与作用域绑定表”章节（Markdown 表格）。
+///
+/// `table` 为 `analyze` 的结果。无绑定时返回空串；最多展示 `MAX_RENDERED` 条绑定，
+/// 超出部分以省略行汇总；提示信息最多展示 20 条，同样汇总省略数量。
 pub fn render_bindings(table: &SymbolTable) -> String {
     if table.bindings.is_empty() {
         return String::new();

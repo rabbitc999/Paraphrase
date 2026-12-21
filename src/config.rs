@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use toml::Value;
 
+/// 目标后端：`Python` 让 AI 生成 Python 代码，`Direct` 不调用 AI 直接运行源程序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
     Python,
@@ -12,6 +13,7 @@ pub enum Backend {
 }
 
 impl Backend {
+    /// 返回后端的配置名（`python` / `direct`）。
     pub fn name(self) -> &'static str {
         match self {
             Backend::Python => "python",
@@ -20,6 +22,7 @@ impl Backend {
     }
 }
 
+/// 产物组织方式：`Single` 单文件，`Project` 多文件工程。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Single,
@@ -27,6 +30,7 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// 返回模式的配置名（`single` / `project`）。
     pub fn name(self) -> &'static str {
         match self {
             Mode::Single => "single",
@@ -35,6 +39,7 @@ impl Mode {
     }
 }
 
+/// 全局运行配置，由内置默认值、环境变量、config.toml 与 CLI 参数按优先级合并而成。
 #[derive(Clone, Debug)]
 pub struct Config {
     pub base_url: String,
@@ -74,6 +79,8 @@ pub struct Config {
 }
 
 impl Config {
+    /// 计算总尝试次数：优先用 `--max-attempts` 覆盖值，否则为 `1 + max_retries`。
+    /// 结果钳制到 `[1, 10]`，防止无限重试。
     pub fn attempts(&self) -> u32 {
         match self.max_attempts_override {
             Some(n) => n.max(1).min(10),
@@ -81,10 +88,13 @@ impl Config {
         }
     }
 
+    /// 返回程序入口文件名（固定为 `main.py`）。
     pub fn entry_file(&self) -> &'static str {
         "main.py"
     }
 
+    /// 根据后端与模式选择对应的系统提示词文件路径。
+    /// 相对路径按项目根目录 `root` 解析。
     pub fn system_prompt_path(&self) -> PathBuf {
         let name = match self.backend {
             Backend::Direct => &self.prompt_direct,
@@ -94,14 +104,18 @@ impl Config {
         resolve_path(&self.root, name)
     }
 
+    /// 返回核心 API 速查表文件路径（相对路径按 `root` 解析）。
     pub fn core_api_path(&self) -> PathBuf {
         resolve_path(&self.root, &self.core_api)
     }
 
+    /// 返回所有本地模块搜索路径，逐条按 `root` 解析为绝对路径。
     pub fn resolved_module_paths(&self) -> Vec<PathBuf> {
         self.module_paths.iter().map(|p| resolve_path(&self.root, p)).collect()
     }
 
+    /// 返回打码后的 API key，用于日志/摘要展示（只保留首尾各 4 字符）。
+    /// 空 key 返回 `(empty)`，长度不超过 8 时全部打星。
     pub fn masked_key(&self) -> String {
         let chars: Vec<char> = self.api_key.chars().collect();
         if chars.is_empty() {
@@ -113,6 +127,7 @@ impl Config {
         format!("{}...{}", chars[..4].iter().collect::<String>(), chars[chars.len() - 4..].iter().collect::<String>())
     }
 
+    /// 返回一行式配置摘要，供命令行打印；密钥经 `masked_key` 打码。
     pub fn summary(&self) -> String {
         format!(
             "model={} target={}/{} thinking={} max_tokens={} context_window={} attempts={} (1+{} retries) oracle={} api_key={}",
@@ -130,6 +145,7 @@ impl Config {
     }
 }
 
+/// 把 `name` 解析为路径：绝对路径原样返回，相对路径拼到 `root` 之下。
 fn resolve_path(root: &Path, name: &str) -> PathBuf {
     let p = PathBuf::from(name);
     if p.is_absolute() { p } else { root.join(p) }
@@ -179,6 +195,7 @@ paths = []
 enabled = true
 "#;
 
+/// 从 TOML 值中读取 `section.key` 的字符串，缺失或类型不符时返回 `default`。
 fn get_str(root: &Value, section: &str, key: &str, default: &str) -> String {
     root.get(section)
         .and_then(|t| t.get(key))
@@ -186,6 +203,7 @@ fn get_str(root: &Value, section: &str, key: &str, default: &str) -> String {
         .unwrap_or_else(|| default.to_string())
 }
 
+/// 从 TOML 值中读取 `section.key` 的布尔值，缺失或类型不符时返回 `default`。
 fn get_bool(root: &Value, section: &str, key: &str, default: bool) -> bool {
     root.get(section)
         .and_then(|t| t.get(key))
@@ -193,6 +211,7 @@ fn get_bool(root: &Value, section: &str, key: &str, default: bool) -> bool {
         .unwrap_or(default)
 }
 
+/// 从 TOML 值中读取 `section.key` 的整数，缺失或类型不符时返回 `default`。
 fn get_i64(root: &Value, section: &str, key: &str, default: i64) -> i64 {
     root.get(section)
         .and_then(|t| t.get(key))
@@ -200,6 +219,7 @@ fn get_i64(root: &Value, section: &str, key: &str, default: i64) -> i64 {
         .unwrap_or(default)
 }
 
+/// 从 TOML 值中读取 `section.key` 的浮点数，兼容整数写法，缺失时返回 `default`。
 fn get_f64(root: &Value, section: &str, key: &str, default: f64) -> f64 {
     root.get(section)
         .and_then(|t| t.get(key))
@@ -207,6 +227,8 @@ fn get_f64(root: &Value, section: &str, key: &str, default: f64) -> f64 {
         .unwrap_or(default)
 }
 
+/// 把命令行传来的布尔字符串解析为 bool，识别 1/true/yes/on 与 0/false/no/off，
+/// 其余返回 `default`。
 fn parse_bool(text: &str, default: bool) -> bool {
     match text.trim().to_ascii_lowercase().as_str() {
         "1" | "true" | "yes" | "on" => true,
@@ -215,11 +237,15 @@ fn parse_bool(text: &str, default: bool) -> bool {
     }
 }
 
+/// 递归合并两份 TOML 值：两张表逐键合并，其余情况用覆盖值替换基值。
+///
+/// 用于让用户 config.toml 只覆盖部分默认项，而非整体替换。
 fn deep_merge(base: &mut Value, override_value: Value) {
     match (base, override_value) {
         (Value::Table(base_map), Value::Table(over_map)) => {
             for (key, value) in over_map {
                 match base_map.get_mut(&key) {
+                    // 键已存在则递归合并，保留未覆盖的子项。
                     Some(existing) => deep_merge(existing, value),
                     None => {
                         base_map.insert(key, value);
@@ -231,6 +257,7 @@ fn deep_merge(base: &mut Value, override_value: Value) {
     }
 }
 
+/// 在 TOML 根值中设置 `section.key`，表不存在时自动创建。
 fn set_key(root: &mut Value, section: &str, key: &str, value: Value) {
     if let Value::Table(map) = root {
         let table = map.entry(section.to_string()).or_insert_with(|| Value::Table(Default::default()));
@@ -240,6 +267,10 @@ fn set_key(root: &mut Value, section: &str, key: &str, value: Value) {
     }
 }
 
+/// 定位配置文件路径。
+///
+/// 优先级：显式参数 `explicit` > 环境变量 `PARAPHRASE_CONFIG` 等 >
+/// 当前目录的 `config.toml` > 可执行文件所在 crate 根目录的 `config.toml`。
 pub fn find_config_path(explicit: &str) -> PathBuf {
     if !explicit.is_empty() {
         return PathBuf::from(explicit);
@@ -259,11 +290,16 @@ pub fn find_config_path(explicit: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml")
 }
 
+/// 返回项目根目录（配置文件所在目录），定位失败时退化为当前目录。
 pub fn project_root() -> PathBuf {
     find_config_path("").parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
 }
 
-/// Apply one CLI flag that maps to `section.key`.
+/// 应用一个映射到 `section.key` 的命令行参数。
+///
+/// `root` 为待修改的 TOML 值，`flags` 为全部命令行参数，`flag` 为参数名，
+/// `section` / `key` 为目标配置位置。参数缺失或值为空时不做修改；
+/// 值的类型依据现有配置推断（布尔/整数/浮点/字符串）。
 fn apply_flag(root: &mut Value, flags: &HashMap<String, String>, flag: &str, section: &str, key: &str) {
     let Some(raw) = flags.get(flag) else { return };
     if raw.is_empty() {
@@ -279,6 +315,10 @@ fn apply_flag(root: &mut Value, flags: &HashMap<String, String>, flag: &str, sec
     set_key(root, section, key, value);
 }
 
+/// 按“内置默认值 < config.toml < 环境变量 < 命令行参数”的优先级加载配置。
+///
+/// `flags` 为命令行参数表。返回构建好的 `Config`；TOML 解析失败、
+/// `target.backend` 或 `target.mode` 取值非法时返回错误。
 pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
     let config_path = find_config_path(flags.get("config").map(|s| s.as_str()).unwrap_or(""));
     let mut root: Value = toml::from_str(DEFAULT_TOML).context("invalid built-in defaults")?;
@@ -291,8 +331,8 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
         deep_merge(&mut root, parsed);
     }
 
-    // Environment overrides (before CLI). PARAPHRASE_* is the canonical prefix;
-    // the old REPEAT_* / AI_REPLY_* names remain as backward-compatible fallbacks.
+    // 环境变量覆盖（在 CLI 之前应用）。PARAPHRASE_* 为规范前缀，
+    // 旧 REPEAT_* / AI_REPLY_* 作为向后兼容的回退保留。
     for (env_key, section, key) in [
         ("REPEAT_API_KEY", "api", "api_key"),
         ("AI_REPLY_API_KEY", "api", "api_key"),
@@ -318,7 +358,7 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
         }
     }
 
-    // CLI overrides (highest priority).
+    // 命令行参数覆盖（优先级最高）。
     for (flag, section, key) in [
         ("base_url", "api", "base_url"),
         ("api_key", "api", "api_key"),
@@ -365,11 +405,13 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
         .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
         .unwrap_or_default();
 
+    // --max-attempts 单独保存，最终由 attempts() 钳制到合理范围。
     let max_attempts_override = flags
         .get("max_attempts")
         .filter(|s| !s.is_empty())
         .and_then(|s| s.parse::<u32>().ok());
 
+    // 配置文件所在目录作为相对路径的解析基准。
     let root_dir = config_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
 
     Ok(Config {

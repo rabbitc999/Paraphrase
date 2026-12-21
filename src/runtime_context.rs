@@ -4,6 +4,10 @@ use crate::config::Config;
 use crate::util::{env_first, now_unix, utc_stamp};
 use std::sync::OnceLock;
 
+/// 探测当前环境的标准输出编码描述。
+///
+/// 优先读取 `PYTHONIOENCODING`；Windows 下再尝试 `chcp` 获取控制台代码页；
+/// 探测不到时返回提示“按非 UTF-8 处理、显式输出 UTF-8”的兜底文本。
 fn stdout_encoding() -> String {
     let env = env_first(&["PYTHONIOENCODING"]);
     if !env.is_empty() {
@@ -12,6 +16,7 @@ fn stdout_encoding() -> String {
     #[cfg(windows)]
     {
         use std::process::Command;
+        // chcp 输出随系统语言不同（英文 code page / 中文 代码页），两种都识别。
         if let Ok(output) = Command::new("cmd").args(["/c", "chcp"]).output() {
             let text = String::from_utf8_lossy(&output.stdout);
             for line in text.lines() {
@@ -21,9 +26,11 @@ fn stdout_encoding() -> String {
             }
         }
     }
+    // 探测失败时保守提示，宁可让模型显式指定 UTF-8 也不要赌平台默认编码。
     "unknown — assume non-UTF-8 on Windows; emit UTF-8 explicitly".to_string()
 }
 
+/// 运行 `program` 并取第一行非空输出作为版本字符串；执行失败或无输出返回 `None`。
 fn tool_version(program: &str, args: &[&str]) -> Option<String> {
     let output = std::process::Command::new(program).args(args).output().ok()?;
     if !output.status.success() {
@@ -34,6 +41,10 @@ fn tool_version(program: &str, args: &[&str]) -> Option<String> {
     Some(line.trim().to_string())
 }
 
+/// 收集工具链事实（目前为 Python 版本），进程内只探测一次。
+///
+/// `cfg` 提供解释器路径。用 `OnceLock` 缓存，因为版本在运行期间不会变化，
+/// 避免每次请求都启动子进程；返回键值对的克隆。
 fn toolchain_facts(cfg: &Config) -> Vec<(String, String)> {
     static CACHE: OnceLock<Vec<(String, String)>> = OnceLock::new();
     CACHE
@@ -47,6 +58,11 @@ fn toolchain_facts(cfg: &Config) -> Vec<(String, String)> {
         .clone()
 }
 
+/// 渲染运行时上下文系统消息。
+///
+/// `cfg` 决定是否启用及解释器路径。返回包含当前 UTC 时间、操作系统、编码、
+/// 工作目录、用户/主机/语言、Python 版本与目标后端等事实的字符串；
+/// 功能关闭时返回空串。这些事实被视为权威，用来纠正模型对环境的臆测。
 pub fn render(cfg: &Config) -> String {
     if !cfg.runtime_context {
         return String::new();
@@ -59,6 +75,7 @@ pub fn render(cfg: &Config) -> String {
     if let Ok(cwd) = std::env::current_dir() {
         facts.push(("Working directory".into(), cwd.display().to_string()));
     }
+    // 各平台用户名变量不同，按优先级取第一个非空值。
     let user = env_first(&["USERNAME", "USER", "LOGNAME"]);
     if !user.is_empty() {
         facts.push(("User".into(), user));
@@ -67,6 +84,7 @@ pub fn render(cfg: &Config) -> String {
     if !host.is_empty() {
         facts.push(("Host".into(), host));
     }
+    // 语言环境变量同样按优先级回退，用于提示输出可能涉及的本地化。
     let lang = env_first(&["LC_ALL", "LC_MESSAGES", "LANG"]);
     if !lang.is_empty() {
         facts.push(("Language/locale".into(), lang));
