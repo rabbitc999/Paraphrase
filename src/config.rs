@@ -1,0 +1,410 @@
+//! Configuration: built-in defaults < environment < config.toml < CLI flags.
+
+use anyhow::{bail, Context, Result};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use toml::Value;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Backend {
+    Python,
+    Direct,
+}
+
+impl Backend {
+    pub fn name(self) -> &'static str {
+        match self {
+            Backend::Python => "python",
+            Backend::Direct => "direct",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Single,
+    Project,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Mode::Single => "single",
+            Mode::Project => "project",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Config {
+    pub base_url: String,
+    pub api_key: String,
+    pub model: String,
+    pub temperature: f32,
+    pub max_tokens: u32,
+    pub context_window: u32,
+    pub thinking: bool,
+    pub api_timeout_secs: u64,
+    pub max_retries: u32,
+    pub run_timeout_secs: u64,
+    pub tests_required: bool,
+    pub tests_min: usize,
+    pub tests_max: usize,
+    pub tests_embedded: bool,
+    pub check_against_oracle: bool,
+    pub backend: Backend,
+    pub mode: Mode,
+    pub python: String,
+    pub min_project_files: usize,
+    pub oracle: bool,
+    pub prompt_python_single: String,
+    pub prompt_python_project: String,
+    pub prompt_direct: String,
+    pub runtime_context: bool,
+    pub modules_enabled: bool,
+    pub core_api: String,
+    pub module_paths: Vec<String>,
+    pub symbols_enabled: bool,
+    pub config_path: PathBuf,
+    pub root: PathBuf,
+    pub out: String,
+    #[allow(dead_code)]
+    pub label: String,
+    pub max_attempts_override: Option<u32>,
+}
+
+impl Config {
+    pub fn attempts(&self) -> u32 {
+        match self.max_attempts_override {
+            Some(n) => n.max(1).min(10),
+            None => (1 + self.max_retries).max(1).min(10),
+        }
+    }
+
+    pub fn entry_file(&self) -> &'static str {
+        "main.py"
+    }
+
+    pub fn system_prompt_path(&self) -> PathBuf {
+        let name = match self.backend {
+            Backend::Direct => &self.prompt_direct,
+            Backend::Python if self.mode == Mode::Project => &self.prompt_python_project,
+            Backend::Python => &self.prompt_python_single,
+        };
+        resolve_path(&self.root, name)
+    }
+
+    pub fn core_api_path(&self) -> PathBuf {
+        resolve_path(&self.root, &self.core_api)
+    }
+
+    pub fn resolved_module_paths(&self) -> Vec<PathBuf> {
+        self.module_paths.iter().map(|p| resolve_path(&self.root, p)).collect()
+    }
+
+    pub fn masked_key(&self) -> String {
+        let chars: Vec<char> = self.api_key.chars().collect();
+        if chars.is_empty() {
+            return "(empty)".to_string();
+        }
+        if chars.len() <= 8 {
+            return "*".repeat(chars.len());
+        }
+        format!("{}...{}", chars[..4].iter().collect::<String>(), chars[chars.len() - 4..].iter().collect::<String>())
+    }
+
+    pub fn summary(&self) -> String {
+        format!(
+            "model={} target={}/{} thinking={} max_tokens={} context_window={} attempts={} (1+{} retries) oracle={} api_key={}",
+            self.model,
+            self.backend.name(),
+            self.mode.name(),
+            if self.thinking { "on" } else { "off" },
+            self.max_tokens,
+            self.context_window,
+            self.attempts(),
+            self.max_retries,
+            if self.oracle { "on" } else { "off" },
+            self.masked_key()
+        )
+    }
+}
+
+fn resolve_path(root: &Path, name: &str) -> PathBuf {
+    let p = PathBuf::from(name);
+    if p.is_absolute() { p } else { root.join(p) }
+}
+
+const DEFAULT_TOML: &str = r#"
+[api]
+base_url = "https://api.deepseek.com"
+api_key = ""
+model = "deepseek-flash"
+temperature = 0.0
+max_tokens = 393216
+context_window = 1048576
+thinking = true
+timeout_secs = 180
+
+[generation]
+max_retries = 4
+timeout_secs = 15
+
+[tests]
+required = true
+min_tests = 2
+max_tests = 8
+embedded = true
+check_against_oracle = true
+
+[target]
+backend = "python"
+mode = "single"
+python = "python"
+min_project_files = 2
+oracle = true
+
+[prompts]
+python_single = "prompts/python_to_python.en.md"
+python_project = "prompts/python_to_python_project.en.md"
+direct = "prompts/python_direct.en.md"
+runtime_context = true
+
+[modules]
+enabled = true
+core_api = "prompts/python_api.md"
+paths = []
+
+[symbols]
+enabled = true
+"#;
+
+fn get_str(root: &Value, section: &str, key: &str, default: &str) -> String {
+    root.get(section)
+        .and_then(|t| t.get(key))
+        .map(|v| v.as_str().unwrap_or(default).to_string())
+        .unwrap_or_else(|| default.to_string())
+}
+
+fn get_bool(root: &Value, section: &str, key: &str, default: bool) -> bool {
+    root.get(section)
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_bool())
+        .unwrap_or(default)
+}
+
+fn get_i64(root: &Value, section: &str, key: &str, default: i64) -> i64 {
+    root.get(section)
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_integer())
+        .unwrap_or(default)
+}
+
+fn get_f64(root: &Value, section: &str, key: &str, default: f64) -> f64 {
+    root.get(section)
+        .and_then(|t| t.get(key))
+        .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
+        .unwrap_or(default)
+}
+
+fn parse_bool(text: &str, default: bool) -> bool {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "1" | "true" | "yes" | "on" => true,
+        "0" | "false" | "no" | "off" => false,
+        _ => default,
+    }
+}
+
+fn deep_merge(base: &mut Value, override_value: Value) {
+    match (base, override_value) {
+        (Value::Table(base_map), Value::Table(over_map)) => {
+            for (key, value) in over_map {
+                match base_map.get_mut(&key) {
+                    Some(existing) => deep_merge(existing, value),
+                    None => {
+                        base_map.insert(key, value);
+                    }
+                }
+            }
+        }
+        (base, value) => *base = value,
+    }
+}
+
+fn set_key(root: &mut Value, section: &str, key: &str, value: Value) {
+    if let Value::Table(map) = root {
+        let table = map.entry(section.to_string()).or_insert_with(|| Value::Table(Default::default()));
+        if let Value::Table(t) = table {
+            t.insert(key.to_string(), value);
+        }
+    }
+}
+
+pub fn find_config_path(explicit: &str) -> PathBuf {
+    if !explicit.is_empty() {
+        return PathBuf::from(explicit);
+    }
+    for name in ["PARAPHRASE_CONFIG", "REPEAT_CONFIG", "NL2PY_CONFIG"] {
+        if let Ok(v) = std::env::var(name) {
+            if !v.is_empty() {
+                return PathBuf::from(v);
+            }
+        }
+    }
+    let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+    let local = cwd.join("config.toml");
+    if local.exists() {
+        return local;
+    }
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("config.toml")
+}
+
+pub fn project_root() -> PathBuf {
+    find_config_path("").parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."))
+}
+
+/// Apply one CLI flag that maps to `section.key`.
+fn apply_flag(root: &mut Value, flags: &HashMap<String, String>, flag: &str, section: &str, key: &str) {
+    let Some(raw) = flags.get(flag) else { return };
+    if raw.is_empty() {
+        return;
+    }
+    let existing = root.get(section).and_then(|t| t.get(key));
+    let value = match existing {
+        Some(Value::Boolean(default)) => Value::Boolean(parse_bool(raw, *default)),
+        Some(Value::Integer(_)) => Value::Integer(raw.parse::<i64>().unwrap_or(0)),
+        Some(Value::Float(_)) => Value::Float(raw.parse::<f64>().unwrap_or(0.0)),
+        _ => Value::String(raw.clone()),
+    };
+    set_key(root, section, key, value);
+}
+
+pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
+    let config_path = find_config_path(flags.get("config").map(|s| s.as_str()).unwrap_or(""));
+    let mut root: Value = toml::from_str(DEFAULT_TOML).context("invalid built-in defaults")?;
+
+    if config_path.exists() {
+        let text = std::fs::read_to_string(&config_path)
+            .with_context(|| format!("cannot read config `{}`", config_path.display()))?;
+        let parsed: Value = toml::from_str(&text)
+            .with_context(|| format!("invalid TOML in `{}`", config_path.display()))?;
+        deep_merge(&mut root, parsed);
+    }
+
+    // Environment overrides (before CLI). PARAPHRASE_* is the canonical prefix;
+    // the old REPEAT_* / AI_REPLY_* names remain as backward-compatible fallbacks.
+    for (env_key, section, key) in [
+        ("REPEAT_API_KEY", "api", "api_key"),
+        ("AI_REPLY_API_KEY", "api", "api_key"),
+        ("PARAPHRASE_API_KEY", "api", "api_key"),
+        ("REPEAT_BASE_URL", "api", "base_url"),
+        ("AI_REPLY_BASE_URL", "api", "base_url"),
+        ("PARAPHRASE_BASE_URL", "api", "base_url"),
+        ("REPEAT_MODEL", "api", "model"),
+        ("AI_REPLY_MODEL", "api", "model"),
+        ("PARAPHRASE_MODEL", "api", "model"),
+    ] {
+        if let Ok(v) = std::env::var(env_key) {
+            if !v.is_empty() {
+                set_key(&mut root, section, key, Value::String(v));
+            }
+        }
+    }
+    for name in ["PARAPHRASE_TEMPERATURE", "REPEAT_TEMPERATURE"] {
+        if let Ok(v) = std::env::var(name) {
+            if let Ok(n) = v.parse::<f64>() {
+                set_key(&mut root, "api", "temperature", Value::Float(n));
+            }
+        }
+    }
+
+    // CLI overrides (highest priority).
+    for (flag, section, key) in [
+        ("base_url", "api", "base_url"),
+        ("api_key", "api", "api_key"),
+        ("model", "api", "model"),
+        ("temperature", "api", "temperature"),
+        ("max_tokens", "api", "max_tokens"),
+        ("context_window", "api", "context_window"),
+        ("thinking", "api", "thinking"),
+        ("api_timeout", "api", "timeout_secs"),
+        ("max_retries", "generation", "max_retries"),
+        ("timeout", "generation", "timeout_secs"),
+        ("tests_required", "tests", "required"),
+        ("tests_min", "tests", "min_tests"),
+        ("tests_max", "tests", "max_tests"),
+        ("embedded", "tests", "embedded"),
+        ("check_against_oracle", "tests", "check_against_oracle"),
+        ("backend", "target", "backend"),
+        ("mode", "target", "mode"),
+        ("python", "target", "python"),
+        ("min_project_files", "target", "min_project_files"),
+        ("oracle", "target", "oracle"),
+        ("runtime_context", "prompts", "runtime_context"),
+        ("modules", "modules", "enabled"),
+        ("core_api", "modules", "core_api"),
+        ("symbols", "symbols", "enabled"),
+    ] {
+        apply_flag(&mut root, flags, flag, section, key);
+    }
+
+    let backend = match get_str(&root, "target", "backend", "python").to_ascii_lowercase().as_str() {
+        "python" => Backend::Python,
+        "direct" => Backend::Direct,
+        other => bail!("unknown target.backend `{other}` (expected python or direct)"),
+    };
+    let mode = match get_str(&root, "target", "mode", "single").to_ascii_lowercase().as_str() {
+        "single" => Mode::Single,
+        "project" => Mode::Project,
+        other => bail!("unknown target.mode `{other}` (expected single or project)"),
+    };
+    let module_paths = root
+        .get("modules")
+        .and_then(|t| t.get("paths"))
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default();
+
+    let max_attempts_override = flags
+        .get("max_attempts")
+        .filter(|s| !s.is_empty())
+        .and_then(|s| s.parse::<u32>().ok());
+
+    let root_dir = config_path.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
+
+    Ok(Config {
+        base_url: get_str(&root, "api", "base_url", ""),
+        api_key: get_str(&root, "api", "api_key", ""),
+        model: get_str(&root, "api", "model", ""),
+        temperature: get_f64(&root, "api", "temperature", 0.0) as f32,
+        max_tokens: get_i64(&root, "api", "max_tokens", 0).max(0) as u32,
+        context_window: get_i64(&root, "api", "context_window", 0).max(0) as u32,
+        thinking: get_bool(&root, "api", "thinking", true),
+        api_timeout_secs: get_i64(&root, "api", "timeout_secs", 180).max(1) as u64,
+        max_retries: get_i64(&root, "generation", "max_retries", 4).max(0) as u32,
+        run_timeout_secs: get_i64(&root, "generation", "timeout_secs", 15).max(1) as u64,
+        tests_required: get_bool(&root, "tests", "required", true),
+        tests_min: get_i64(&root, "tests", "min_tests", 2).max(0) as usize,
+        tests_max: get_i64(&root, "tests", "max_tests", 8).max(1) as usize,
+        tests_embedded: get_bool(&root, "tests", "embedded", true),
+        check_against_oracle: get_bool(&root, "tests", "check_against_oracle", true),
+        backend,
+        mode,
+        python: get_str(&root, "target", "python", "python"),
+        min_project_files: get_i64(&root, "target", "min_project_files", 2).max(1) as usize,
+        oracle: get_bool(&root, "target", "oracle", true),
+        prompt_python_single: get_str(&root, "prompts", "python_single", "prompts/python_to_python.en.md"),
+        prompt_python_project: get_str(&root, "prompts", "python_project", "prompts/python_to_python_project.en.md"),
+        prompt_direct: get_str(&root, "prompts", "direct", "prompts/python_direct.en.md"),
+        runtime_context: get_bool(&root, "prompts", "runtime_context", true),
+        modules_enabled: get_bool(&root, "modules", "enabled", true),
+        core_api: get_str(&root, "modules", "core_api", "prompts/python_api.md"),
+        module_paths,
+        symbols_enabled: get_bool(&root, "symbols", "enabled", true),
+        config_path,
+        root: root_dir,
+        out: flags.get("out").cloned().unwrap_or_default(),
+        label: flags.get("label").cloned().unwrap_or_default(),
+        max_attempts_override,
+    })
+}

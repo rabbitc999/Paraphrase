@@ -1,0 +1,68 @@
+# Paraphrase 实验配置——唯一真相。
+# 优先级（低 -> 高）：内置默认值 < PARAPHRASE_* / AI_REPLY_* 环境变量 < 本文件 < 命令行参数。
+# 提示词路径相对本文件所在目录解析。`paraphrase config` 打印有效配置（api_key 掩码）。
+
+[api]
+# OpenAI 兼容端点（可写到 /v1；结尾的 /chat/completions 会被自动去掉）。
+base_url = "https://api.deepseek.com"
+# 留空则依次尝试 AI_REPLY_API_KEY、PARAPHRASE_API_KEY 环境变量。
+api_key = ""
+model = "deepseek-flash"
+temperature = 0.0
+# 最大输出 token（thinking=true 时推理 token 计入其中）。0 = 不发送该限制。
+max_tokens = 393216
+# 输入 context 预算（估算 token）。0 = 不裁剪。
+context_window = 1048576
+# thinking/reasoning 模式：true 发送 {"thinking":{"type":"enabled"}}。
+thinking = true
+# 单次 API 请求超时，秒。
+timeout_secs = 180
+
+[generation]
+# 首次生成后的自动纠错次数；每个用例总机会 = 1 + max_retries。
+max_retries = 4
+# 运行单个产物（含 Oracle）的墙上时间限制，秒。
+timeout_secs = 15
+
+[tests]
+# AI 回复必须包含一个 ```tests JSON 块。
+required = true
+min_tests = 2
+max_tests = 8
+# 内嵌自测：程序须支持 --self-test。
+embedded = true
+# 用源程序当裁判，核对 AI tests 块里的 expected_stdout 是否真的属于原程序。
+check_against_oracle = true
+
+[target]
+# 目标后端：
+#   python  AI 把源 Python 程序翻译成行为等价的 Python 程序（默认）
+#   direct  不调用 AI，直接运行源 Python 程序并输出其 stdout（取 ground truth）
+backend = "python"
+# single = 单文件；project = 多文件工程。
+mode = "single"
+# 解释器路径（可用 --python 覆盖）。
+python = "python"
+# project 模式至少需要的目标文件数（含入口 main.py）。
+min_project_files = 2
+# 是否运行源程序作为权威输出参考段。关闭即纯 AI 编译器模式（不给参考答案）。
+oracle = true
+
+[prompts]
+python_single = "prompts/python_to_python.en.md"
+python_project = "prompts/python_to_python_project.en.md"
+direct = "prompts/python_direct.en.md"
+# 注入运行时事实（时间/OS/工具链/stdout 编码）+ 必须 UTF-8、不许降级语言的硬指令。
+runtime_context = true
+
+[modules]
+# 源程序 import 的本地模块：把源码 + 可见符号放进请求的不稳定区。
+enabled = true
+# Python 常用标准库 API 摘要（稳定区，只读此文件）。
+core_api = "prompts/python_api.md"
+# `import xxx` 的搜索路径（相对本文件）。
+paths = []
+
+[symbols]
+# 名字绑定 + 作用域解析（只记名字，不记类型）。
+enabled = true

@@ -1,0 +1,38 @@
+[
+  {
+    "id": "sum_1_100",
+    "source": "total = 0\nfor i in range(1, 101):\n    total += i\nprint(total)\n",
+    "stdin": "",
+    "expected_stdout": "5050"
+  },
+  {
+    "id": "fib_20",
+    "source": "def fib(n):\n    a, b = 0, 1\n    for _ in range(n):\n        a, b = b, a + b\n    return a\n\nprint(fib(20))\n",
+    "stdin": "",
+    "expected_stdout": "6765"
+  },
+  {
+    "id": "gcd_stdin",
+    "source": "import sys\n\nparts = sys.stdin.read().split()\na, b = int(parts[0]), int(parts[1])\nwhile b:\n    a, b = b, a % b\nprint(a)\n",
+    "stdin": "84 36\n",
+    "expected_stdout": "12"
+  },
+  {
+    "id": "fizzbuzz_1_15",
+    "source": "for i in range(1, 16):\n    if i % 15 == 0:\n        print(\"FizzBuzz\")\n    elif i % 3 == 0:\n        print(\"Fizz\")\n    elif i % 5 == 0:\n        print(\"Buzz\")\n    else:\n        print(i)\n",
+    "stdin": "",
+    "expected_stdout": "1\n2\nFizz\n4\nBuzz\nFizz\n7\n8\nFizz\nBuzz\n11\nFizz\n13\n14\nFizzBuzz"
+  },
+  {
+    "id": "chinese_output",
+    "source": "print(\"你好，世界\")\nprint(\"野兔 said: 道听途说\")\n",
+    "stdin": "",
+    "expected_stdout": "你好，世界\n野兔 said: 道听途说"
+  },
+  {
+    "id": "trunc_div",
+    "source": "a, b = -7, 2\nprint(a // b)\nprint(int(a / b))\nprint(f\"{32}.0\")\n",
+    "stdin": "",
+    "expected_stdout": "-4\n-3\n32.0"
+  }
+]
