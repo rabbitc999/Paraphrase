@@ -1,4 +1,9 @@
 //! Live machine/toolchain facts, rendered as a short unstable system message.
+//!
+//! These facts are probed once per process where possible and regenerated into
+//! each request, so the model sees the actual terminal encoding and Python
+//! version instead of guessing. The UTF-8 instruction is part of the unstable
+//! section and is never trimmed away by context-window management.
 
 use crate::config::Config;
 use crate::util::{env_first, now_unix, utc_stamp};

@@ -1,5 +1,10 @@
 //! OpenAI-compatible `chat/completions` client (non-streaming).
 //! Supports DeepSeek-style `thinking` and `reasoning_content`.
+//!
+//! The request path is deliberately total: every external failure (missing key,
+//! transport error, non-2xx status, malformed JSON, empty choices) becomes a
+//! structured `anyhow::Error` instead of a panic, so the harness can turn it
+//! into an `api_error` record and continue with the remaining work.
 
 use anyhow::{anyhow, Context, Result};
 use serde::{Deserialize, Serialize};
@@ -9,15 +14,20 @@ use std::time::Duration;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum Role {
+    /// 系统消息：承载系统提示词、速查表与运行时上下文。
     System,
+    /// 用户消息：承载待转译请求与纠错反馈。
     User,
+    /// 助手消息：回填上一轮模型回复，供下一轮纠错使用。
     Assistant,
 }
 
 /// 一条聊天消息：由角色 `role` 和文本内容 `content` 组成。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Message {
+    /// 消息角色，决定序列化后的 `role` 字段。
     pub role: Role,
+    /// 消息正文，纯文本内容。
     pub content: String,
 }
 
@@ -89,11 +99,17 @@ struct Usage {
 /// 一次聊天调用的归一化结果：正文、思维链及其字符数、结束原因与 token 用量。
 #[derive(Debug, Clone, Default)]
 pub struct ChatOutcome {
+    /// 模型返回的正文，即待提取的代码与测试块。
     pub text: String,
+    /// DeepSeek 风格的思维链全文；不支持时为空串。
     pub reasoning: String,
+    /// 思维链的 Unicode 字符数（按字符而非字节计）。
     pub reasoning_chars: usize,
+    /// 服务端给出的结束原因，如 `stop` 或 `length`。
     pub finish_reason: Option<String>,
+    /// 本次请求消耗的 prompt token 数。
     pub prompt_tokens: u64,
+    /// 本次请求消耗的 completion token 数。
     pub completion_tokens: u64,
 }
 
@@ -161,6 +177,8 @@ impl Client {
                 "API key is empty: set `api.api_key` in config.toml, set PARAPHRASE_API_KEY / AI_REPLY_API_KEY, or pass --api-key"
             ));
         }
+        // 请求体固定为非流式，保证一次调用拿到完整回复；max_tokens 为 0 时省略该字段，
+        // 让服务端使用模型默认值。temperature 已在构建客户端时钳制到合法区间。
         let body = ChatRequest {
             model: &self.model,
             messages,
@@ -184,6 +202,8 @@ impl Client {
             let cut: String = text.chars().take(600).collect();
             return Err(anyhow!("server returned HTTP {status}: {cut}"));
         }
+        // 响应解析逐层降级：usage 可缺省，choices 必须至少一条，message 可能只在截断时缺席。
+        // 所有可选字段都用 Option 表达，避免对服务端响应做下标访问或解包。
         let parsed: ChatResponse = resp.json().await.context("failed to parse response JSON")?;
         let usage = parsed.usage.clone().unwrap_or_default();
         // 非流式请求只会有一个候选，取第一个即可。

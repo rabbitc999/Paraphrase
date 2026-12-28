@@ -16,10 +16,15 @@ const MAX_RENDERED: usize = 240;
 /// `scope` 所在作用域路径，`line` 行号，`role` 为 `decl` 或 `use`。
 #[derive(Clone, Debug)]
 pub struct Binding {
+    /// 源码中出现的标识符名字。
     pub name: String,
+    /// 该名字指向的声明 ID（如 `param#module.f:0#x`）。
     pub target: String,
+    /// 该名字所在作用域路径。
     pub scope: String,
+    /// 1 基行号。
     pub line: usize,
+    /// 绑定角色：`decl` 表示声明，`use` 表示使用。
     #[allow(dead_code)]
     pub role: &'static str,
 }
@@ -28,16 +33,22 @@ pub struct Binding {
 /// `severity` 为 `warning` 或 `error`（仅 error 会阻断流程）。
 #[derive(Clone, Debug)]
 pub struct SymbolDiagnostic {
+    /// 1 基行号。
     pub line: usize,
+    /// 1 基列号。
     pub col: usize,
+    /// 可读的提示说明。
     pub message: String,
+    /// 严重级别：`warning` 仅作提示，`error` 会阻断转译。
     pub severity: &'static str, // "warning" | "error"
 }
 
 /// 符号表：收集到的全部 `bindings` 与 `diagnostics`。
 #[derive(Clone, Debug, Default)]
 pub struct SymbolTable {
+    /// 名字到声明 ID 的逐次绑定记录。
     pub bindings: Vec<Binding>,
+    /// 重复声明、未声明使用等参考提示。
     pub diagnostics: Vec<SymbolDiagnostic>,
 }
 
@@ -116,7 +127,8 @@ fn is_assign_op(text: &str) -> bool {
 /// `tokens` 为词法单元序列，`start` 为待判定标识符的下标。遇到函数调用的
 /// 括号会提升深度，因此 `f(a, b=1)` 不会被误判为赋值；返回是否存在赋值。
 fn assignment_ahead(tokens: &[Token], start: usize) -> bool {
-    let line = tokens[start].line;
+    let Some(first) = tokens.get(start) else { return false };
+    let line = first.line;
     let mut depth = 0i32;
     for tok in tokens.iter().skip(start + 1) {
         if tok.line != line {
@@ -148,8 +160,7 @@ fn collect_params(tokens: &[Token], start: usize) -> Vec<String> {
     let mut params = Vec::new();
     let mut depth = 0i32;
     let mut i = start;
-    while i < tokens.len() {
-        let tok = &tokens[i];
+    while let Some(tok) = tokens.get(i) {
         if tok.kind == TokenKind::Op && tok.text == "(" {
             depth += 1;
         } else if tok.kind == TokenKind::Op && tok.text == ")" {
@@ -162,7 +173,7 @@ fn collect_params(tokens: &[Token], start: usize) -> Vec<String> {
             // 遇到签名结尾的冒号即停止。
             break;
         } else if tok.kind == TokenKind::Ident && depth == 1 {
-            let prev = if i > 0 { tokens[i - 1].text.as_str() } else { "" };
+            let prev = if i > 0 { tokens.get(i - 1).map(|t| t.text.as_str()).unwrap_or("") } else { "" };
             // 排除属性访问中的名字（前一个 token 是点），并去重。
             if prev != "." && !params.iter().any(|p| p == &tok.text) {
                 params.push(tok.text.clone());
@@ -182,6 +193,8 @@ fn collect_params(tokens: &[Token], start: usize) -> Vec<String> {
 pub fn analyze(tokens: &[Token]) -> SymbolTable {
     let mut table = SymbolTable::default();
     // scopes / scope_indents / indent_stack 分别维护作用域栈、各作用域缩进与所有缩进层级。
+    // scopes 始终以模块作用域打底且永不为空；读写栈顶一律用 `last`/`last_mut` 的
+    // Option 分支，避免任何输入触发解包或下标 panic。
     let mut scopes = vec![Scope::module()];
     let mut scope_indents = vec![0usize];
     let mut indent_stack = vec![0usize];
@@ -200,7 +213,8 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
                 indent_stack.push(indent);
                 // 缩进意味着进入一个新的函数/类体：创建子作用域并登记参数。
                 if let Some((kind, name, params)) = pending.take() {
-                    let parent = scopes.last().unwrap().clone();
+                    // 作用域栈始终以模块层打底；栈顶缺失时安全跳过，绝不 panic。
+                    let Some(parent) = scopes.last().cloned() else { continue };
                     let mut child = parent.child(&kind, &name, scope_indents.len());
                     for param in params {
                         // 声明 ID 形如 param#作用域路径#参数名，便于在提示词中消歧。
@@ -236,7 +250,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         }
 
         let text = tok.text.as_str();
-        let prev_text = if i > 0 { tokens[i - 1].text.as_str() } else { "" };
+        let prev_text = if i > 0 { tokens.get(i - 1).map(|t| t.text.as_str()).unwrap_or("") } else { "" };
 
         if tok.kind == TokenKind::Op {
             match text {
@@ -267,7 +281,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
                     continue;
                 }
                 "lambda" => {
-                    let parent_path = scopes.last().unwrap().path.clone();
+                    let Some(parent_path) = scopes.last().map(|s| s.path.clone()) else { continue };
                     for param in collect_params(tokens, i) {
                         let decl = format!("param#{}#{}", parent_path, param);
                         if let Some(scope) = scopes.last_mut() {
@@ -299,7 +313,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
 
         if let Some(kind) = expect_def_name.take() {
             // `def` / `class` 的名字是当前作用域中的一条声明。
-            let scope = scopes.last_mut().unwrap();
+            let Some(scope) = scopes.last_mut() else { continue };
             let decl = format!("{}#{}#{}", if kind == "def" { "func" } else { "class" }, scope.path, name);
             if scope.decls.insert(name.clone(), decl.clone()).is_some() {
                 table.diagnostics.push(SymbolDiagnostic {
@@ -325,7 +339,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         if expect_target || expect_alias {
             expect_target = false;
             expect_alias = false;
-            let scope = scopes.last_mut().unwrap();
+            let Some(scope) = scopes.last_mut() else { continue };
             let decl = format!("local#{}#{}", scope.path, name);
             scope.decls.insert(name.clone(), decl.clone());
             table.bindings.push(Binding {
@@ -340,7 +354,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
 
         if import_mode {
             import_mode = false;
-            let scope = scopes.last_mut().unwrap();
+            let Some(scope) = scopes.last_mut() else { continue };
             // 导入进来的名字也登记为声明，避免被误报为未定义。
             let decl = format!("import#{}#{}", scope.path, name);
             scope.decls.insert(name.clone(), decl.clone());
@@ -355,7 +369,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
         }
 
         if assignment_ahead(tokens, i) {
-            let scope = scopes.last_mut().unwrap();
+            let Some(scope) = scopes.last_mut() else { continue };
             // 赋值目标：已有声明则复用其 ID，否则新建 local# 声明。
             let decl = scope
                 .decls
@@ -396,7 +410,7 @@ pub fn analyze(tokens: &[Token]) -> SymbolTable {
                 format!("unresolved#{name}")
             }
         };
-        let scope = scopes.last().unwrap().path.clone();
+        let Some(scope) = scopes.last().map(|s| s.path.clone()) else { continue };
         table.bindings.push(Binding {
             name,
             target,

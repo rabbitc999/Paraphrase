@@ -54,7 +54,7 @@ pub fn truncate(s: &str, max_chars: usize) -> String {
     if chars.len() <= max_chars {
         return s.to_string();
     }
-    let mut out: String = chars[..max_chars].iter().collect();
+    let mut out: String = chars.iter().take(max_chars).collect();
     out.push_str("...[truncated]");
     out
 }

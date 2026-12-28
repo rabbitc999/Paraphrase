@@ -27,6 +27,8 @@ pub fn build_messages(cfg: &Config, request: &str, bare: bool) -> Result<Vec<Mes
     if bare {
         return Ok(vec![Message::user(request.to_string())]);
     }
+    // 消息按稳定性排序：系统提示词与核心 API 速查表是稳定前缀，
+    // 运行时上下文与用户请求是易变尾部；裁剪历史时只从中间删除旧的问答对。
     let mut messages = vec![Message::system(system_prompt(cfg)?)];
     if cfg.modules_enabled {
         // 核心 API 速查表作为补充系统消息，读取失败时静默跳过。
@@ -103,7 +105,7 @@ pub fn trim_context(messages: &mut Vec<Message>, context_window: u32, reserve_ou
         if b == 0 { context_window as usize } else { b }
     };
     // 稳定前缀：若首条是系统消息，连同其后一条一起保留。
-    let base = if messages[0].role == Role::System && messages.len() >= 2 { 2 } else { 1 };
+    let base = if messages.first().is_some_and(|m| m.role == Role::System) && messages.len() >= 2 { 2 } else { 1 };
     let mut trimmed = false;
     while estimate_messages_tokens(messages) > budget && messages.len() > base + 2 {
         // 一次删两条（助手提问 + 用户反馈），保持问答成对，至少留下 base + 2 条。

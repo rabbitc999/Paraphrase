@@ -80,6 +80,8 @@ pub fn build_module_section(source: &str, cfg: &Config) -> String {
     if !cfg.modules_enabled {
         return String::new();
     }
+    // 只扫描顶层文本形式的 import，不执行源码；定位失败按标准库处理，
+    // 既不阻塞请求，也不会把不存在的本地文件塞进提示词。
     let imports = parse_imports(source);
     if imports.is_empty() {
         return String::new();

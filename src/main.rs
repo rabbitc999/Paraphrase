@@ -57,11 +57,11 @@ impl Args {
         let mut bools = HashSet::new();
         let mut positional = Vec::new();
         let mut i = 0;
-        while i < raw.len() {
-            let arg = &raw[i];
+        // 全部按 `get` 读取，越界时自然结束或视为无值参数，不使用下标索引。
+        while let Some(arg) = raw.get(i) {
             if arg == "-o" {
-                if i + 1 < raw.len() {
-                    flags.insert("o".to_string(), raw[i + 1].clone());
+                if let Some(value) = raw.get(i + 1) {
+                    flags.insert("o".to_string(), value.clone());
                     i += 1;
                 }
             } else if arg == "-h" {
@@ -72,8 +72,8 @@ impl Args {
                     flags.insert(key.to_string(), value.to_string());
                 } else if matches!(key.as_str(), "bare" | "help" | "show_reasoning" | "mock") {
                     bools.insert(key.to_string());
-                } else if i + 1 < raw.len() && !raw[i + 1].starts_with("--") {
-                    flags.insert(key, raw[i + 1].clone());
+                } else if let Some(value) = raw.get(i + 1).filter(|v| !v.starts_with("--")) {
+                    flags.insert(key, value.clone());
                     i += 1;
                 } else {
                     flags.insert(key, String::new());
@@ -99,10 +99,14 @@ impl Args {
 /// 内置测试用例：`id` 标识，`source` 源码，`stdin` 输入，`expected_stdout` 期望输出。
 #[derive(Deserialize, Clone)]
 struct Case {
+    /// 用例唯一标识，对应 `tests/cases.json` 中的 `id`。
     id: String,
+    /// 待转译的 Python 源码。
     source: String,
+    /// 运行程序时提供的标准输入。
     #[serde(default)]
     stdin: String,
+    /// 期望的标准输出；为空时以源程序 Oracle 输出为准。
     #[serde(default)]
     expected_stdout: String,
 }
@@ -117,9 +121,9 @@ struct SourceSpec {
 }
 
 /// 加载编译期内嵌的 `tests/cases.json` 中的全部用例。
-/// 该文件随二进制打包，格式非法时直接 panic。
-fn load_cases() -> Vec<Case> {
-    serde_json::from_str(CASES_JSON).expect("tests/cases.json must be valid")
+/// 该文件随二进制打包；格式非法时返回带原因的错误，不在请求路径中 panic。
+fn load_cases() -> Result<Vec<Case>> {
+    serde_json::from_str(CASES_JSON).context("tests/cases.json must be valid")
 }
 
 /// 按 `only` 逗号分隔的 id 列表从 `all` 中筛选用例。
@@ -353,7 +357,7 @@ fn source_from_args(args: &Args, _cfg: &Config) -> Result<SourceSpec> {
         });
     }
     if let Some(id) = args.flags.get("case") {
-        let cases = load_cases();
+        let cases = load_cases()?;
         let case = cases
             .iter()
             .find(|c| c.id == *id)
@@ -392,6 +396,8 @@ fn prepare_request(
     cfg: &Config,
     oracle_section: &str,
 ) -> Result<String, Vec<Diagnostic>> {
+    // 请求正文顺序与提示词契约一致：前端结构化结果 -> 本地模块 -> 补充源文件。
+    // 源码语义始终是权威，Token 流、绑定表与参考输出仅作辅助证据。
     let out = frontend::analyze(&source_spec.display, cfg, cfg.symbols_enabled)?;
     let mut request = frontend::build_request(&source_spec.display, &out, "", oracle_section);
     let module_section = modules::build_module_section(&source_spec.display, cfg);
@@ -463,6 +469,9 @@ async fn evaluate_code(
     source_files: &[(String, String)],
     oracle_run: Option<&RunOutcome>,
 ) -> Evaluation {
+    // 校验流水线按“提取 -> 写盘与语法检查 -> 内嵌自测 -> 逐用例测试 ->
+    // 主程序输出比对”推进；任一步失败即写入状态与原因并提前返回，
+    // 所有结果都以数据形式交回调用方，不在校验路径中 panic。
     let mut ev = Evaluation::default();
     let prog = match extract::extract_program(
         raw,
@@ -613,6 +622,8 @@ fn build_feedback(
     raw_prev: &str,
     ev: &Evaluation,
 ) -> String {
+    // 按评估阶段给出针对性诊断，再附上原始源码、上一轮回复与输出契约提醒，
+    // 要求模型重发完整结果而不是补丁；文本长度统一截断以控制上下文预算。
     let mut s = String::from("Your reply did not pass verification.\n\nWhat happened:\n");
     match ev.status.as_str() {
         "no_code" | "structure_error" | "tests_error" => {
@@ -817,6 +828,7 @@ async fn run_case_api(
 
     // direct 后端不调用 AI，直接把源程序运行结果作为输出判定。
     if cfg.backend == Backend::Direct {
+        // unwrap_or_default 只在 Option 为 None 时提供默认值，不会解包失败。
         let run = oracle_run.unwrap_or_default();
         let (pass, status, reason) = judge_output(&run, if case.expected_stdout.is_empty() { None } else { Some(&case.expected_stdout) });
         let adir = out_dir.join("attempt_1");
@@ -848,6 +860,8 @@ async fn run_case_api(
         });
     }
 
+    // 组装对话上下文：系统提示词提供输出契约，用户消息提供源码与分析证据。
+    // 后续每轮失败都会成对追加助手回复与诊断反馈，由 trim_context 控制窗口预算。
     let mut messages: Vec<Message> = prompt::build_messages(cfg, &request, bare)?;
     let mut attempt_log = Vec::new();
     let mut mock_case_tests = if mock {
@@ -866,6 +880,8 @@ async fn run_case_api(
     let mut final_ev = Evaluation::default();
     let mut any_trimmed = false;
 
+    // 每次尝试独立落盘一个 attempt_N 目录，便于事后审计模型输入与诊断。
+    // API 失败直接终止循环并记为 api_error；校验失败则带着真实诊断进入下一轮。
     for attempt in 1..=total_attempts {
         attempts = attempt;
         let adir = out_dir.join(format!("attempt_{attempt}"));
@@ -1071,7 +1087,7 @@ fn cmd_config(args: &Args) -> Result<()> {
 
 /// 实现 `cases` 子命令：列出全部内置用例的 id、输入、期望输出与源码。
 fn cmd_cases() -> Result<()> {
-    for case in load_cases() {
+    for case in load_cases()? {
         println!("=== {} ===", case.id);
         println!("stdin: {:?}", case.stdin);
         println!("expected stdout: {:?}", case.expected_stdout);
@@ -1118,7 +1134,7 @@ async fn cmd_run(args: &Args) -> Result<()> {
     let cfg = config::load(&args.flags)?;
     let source_spec = source_from_args(args, &cfg)?;
     let mut case = if let Some(id) = args.flags.get("case") {
-        load_cases().into_iter().find(|c| c.id == *id).ok_or_else(|| anyhow!("unknown case {id}"))?
+        load_cases()?.into_iter().find(|c| c.id == *id).ok_or_else(|| anyhow!("unknown case {id}"))?
     } else {
         Case {
             id: "adhoc".into(),
@@ -1241,7 +1257,7 @@ async fn cmd_eval(args: &Args) -> Result<()> {
     let cfg = config::load(&args.flags)?;
     let _ = prompt::system_prompt(&cfg)?;
     let client = make_client(&cfg)?;
-    let all = load_cases();
+    let all = load_cases()?;
     let cases = select_cases(&all, args.flags.get("only").map(|s| s.as_str()));
     if cases.is_empty() {
         bail!("no cases selected");
@@ -1281,7 +1297,7 @@ async fn cmd_eval(args: &Args) -> Result<()> {
 /// 对每条回复执行与 `eval` 相同的评估流程，但不再调用 AI，也不会有多轮纠错。
 async fn cmd_verify(args: &Args) -> Result<()> {
     let cfg = config::load(&args.flags)?;
-    let cases = load_cases();
+    let cases = load_cases()?;
     let selected = select_cases(&cases, args.flags.get("only").map(|s| s.as_str()));
     let dir = args.flags.get("dir").map(PathBuf::from);
     let response = args.flags.get("response").map(PathBuf::from);

@@ -7,7 +7,9 @@ use serde::{Deserialize, Serialize};
 /// 一个生成的文件：`path` 为项目内相对路径，`code` 为源码内容。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeFile {
+    /// 项目内相对路径，写入前已通过 `safe_relative_path` 校验。
     pub path: String,
+    /// 文件源码正文。
     pub code: String,
 }
 
@@ -15,10 +17,13 @@ pub struct CodeFile {
 /// 名称可缺省，解析时会自动补 `test N`。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct TestSpec {
+    /// 用例名称，用于失败诊断。
     #[serde(default)]
     pub name: String,
+    /// 喂给程序的标准输入。
     #[serde(default)]
     pub stdin: String,
+    /// 期望的标准输出。
     pub expected_stdout: String,
 }
 
@@ -26,8 +31,11 @@ pub struct TestSpec {
 /// `has_tests_block` 标记回复中是否出现过 `tests` 代码块。
 #[derive(Debug, Clone, Default)]
 pub struct ExtractedProgram {
+    /// 待写入并运行的源文件列表。
     pub files: Vec<CodeFile>,
+    /// 从 `tests` 块解析出的测试用例。
     pub tests: Vec<TestSpec>,
+    /// 回复中是否存在 `tests` 块，便于区分“缺块”和“块内格式错误”。
     pub has_tests_block: bool,
 }
 
@@ -35,6 +43,7 @@ pub struct ExtractedProgram {
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct DirectOutput {
+    /// 抽取出的纯文本输出。
     pub stdout: String,
 }
 
@@ -82,7 +91,8 @@ fn parse_blocks(raw: &str) -> Vec<RawBlock> {
     let mut blocks = Vec::new();
     let mut i = 0;
     while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+        // 用 `get` 读取当前行，避免游标异常时触发数组越界 panic。
+        let Some(trimmed) = lines.get(i).map(|l| l.trim_start()) else { break };
         if let Some(rest) = trimmed.strip_prefix("```") {
             let info = rest.trim();
             let mut tokens = info.split_whitespace();
@@ -100,12 +110,12 @@ fn parse_blocks(raw: &str) -> Vec<RawBlock> {
             let mut body = String::new();
             let mut j = i + 1;
             let mut closed = false;
-            while j < lines.len() {
-                if lines[j].trim_start().starts_with("```") {
+            while let Some(line) = lines.get(j) {
+                if line.trim_start().starts_with("```") {
                     closed = true;
                     break;
                 }
-                body.push_str(lines[j]);
+                body.push_str(line);
                 body.push('\n');
                 j += 1;
             }
@@ -174,27 +184,32 @@ pub fn extract_program(
     min_tests: usize,
     max_tests: usize,
 ) -> Result<ExtractedProgram, (String, String)> {
+    // 提取分两阶段：先校验 `tests` 契约，再筛选代码候选块。
+    // 任何异常都返回 `(错误类别, 原因)`，使上层生成精准的纠错反馈而不是中断流程。
     let blocks = parse_blocks(raw);
     // tests 块必须恰好一个，多余或缺失都视为结构错误。
     let test_blocks: Vec<&RawBlock> = blocks.iter().filter(|b| is_tests_tag(&b.info_first)).collect();
-    let (tests, has_tests_block) = if test_blocks.is_empty() {
-        if tests_required {
+    // 用切片模式替代下标访问：0 块按配置决定是否报错，1 块解析，多块报结构错误。
+    let (tests, has_tests_block) = match test_blocks.as_slice() {
+        [] => {
+            if tests_required {
+                return Err((
+                    "tests_error".to_string(),
+                    format!(
+                        "the reply has no ```tests block; a JSON array of at least {min_tests} test cases \
+                         ({{\"name\", \"stdin\", \"expected_stdout\"}}) is required"
+                    ),
+                ));
+            }
+            (Vec::new(), false)
+        }
+        [only] => (parse_tests_block(&only.body, min_tests, max_tests)?, true),
+        _ => {
             return Err((
                 "tests_error".to_string(),
-                format!(
-                    "the reply has no ```tests block; a JSON array of at least {min_tests} test cases \
-                     ({{\"name\", \"stdin\", \"expected_stdout\"}}) is required"
-                ),
+                format!("found {} ```tests blocks; exactly one JSON array is expected", test_blocks.len()),
             ));
         }
-        (Vec::new(), false)
-    } else if test_blocks.len() > 1 {
-        return Err((
-            "tests_error".to_string(),
-            format!("found {} ```tests blocks; exactly one JSON array is expected", test_blocks.len()),
-        ));
-    } else {
-        (parse_tests_block(&test_blocks[0].body, min_tests, max_tests)?, true)
     };
 
     // 候选代码块：排除 tests 与非代码标签，且必须是 Python 块或无标签块。
@@ -209,8 +224,15 @@ pub fn extract_program(
 
     let files: Vec<CodeFile> = match mode {
         Mode::Single => {
-            // 单文件模式优先取显式标注 python 的块，否则取第一个候选。
-            let chosen = candidates.iter().find(|b| b.is_python).copied().unwrap_or(candidates[0]);
+            // 单文件模式优先取显式标注 python 的块，否则退回首个候选块。
+            let chosen = candidates
+                .iter()
+                .find(|b| b.is_python)
+                .copied()
+                .or_else(|| candidates.first().copied());
+            let Some(chosen) = chosen else {
+                return Err(("no_code".to_string(), "the reply contained no Python source block".to_string()));
+            };
             vec![CodeFile { path: entry.to_string(), code: chosen.body.clone() }]
         }
         Mode::Project => {
@@ -265,15 +287,18 @@ pub fn extract_direct(raw: &str) -> Result<DirectOutput, (String, String)> {
     let lines: Vec<&str> = text.split('\n').collect();
     let mut i = 0;
     while i < lines.len() {
-        let trimmed = lines[i].trim_start();
+        let Some(trimmed) = lines.get(i).map(|l| l.trim_start()) else { break };
         if let Some(rest) = trimmed.strip_prefix("```") {
             let info = rest.trim().to_ascii_lowercase();
             let first = info.split_whitespace().next().unwrap_or("").to_string();
             if first.is_empty() || matches!(first.as_str(), "text" | "txt" | "output" | "stdout" | "result" | "plain") {
                 let mut body = String::new();
                 let mut j = i + 1;
-                while j < lines.len() && !lines[j].trim_start().starts_with("```") {
-                    body.push_str(lines[j]);
+                while let Some(line) = lines.get(j) {
+                    if line.trim_start().starts_with("```") {
+                        break;
+                    }
+                    body.push_str(line);
                     body.push('\n');
                     j += 1;
                 }

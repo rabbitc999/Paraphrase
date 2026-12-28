@@ -16,16 +16,27 @@ use crate::symbols::{self, SymbolTable};
 /// 注释、换行、缩进、反缩进与文件结束。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TokenKind {
+    /// Python 关键字或软关键字。
     Kw,
+    /// 标识符。
     Ident,
+    /// 数字字面量。
     Num,
+    /// 普通字符串字面量（含 `r`/`b`/`u` 前缀）。
     String,
+    /// f-string 字面量。
     FStr,
+    /// 运算符或分隔符。
     Op,
+    /// 单行注释。
     Comment,
+    /// 换行符。
     Newline,
+    /// 行首缩进增量。
     Indent,
+    /// 行首缩进出栈。
     Dedent,
+    /// 文件结束标记。
     Eof,
 }
 
@@ -51,17 +62,24 @@ impl TokenKind {
 /// 一个词法单元：`kind` 类别、`text` 词素、`line`/`col` 为 1 基的行列位置。
 #[derive(Clone, Debug)]
 pub struct Token {
+    /// 词法类别。
     pub kind: TokenKind,
+    /// 原始词素文本。
     pub text: String,
+    /// 1 基起始行号。
     pub line: usize,
+    /// 1 基起始列号。
     pub col: usize,
 }
 
 /// 一条诊断信息：`line`/`col` 为位置，`message` 为说明。
 #[derive(Clone, Debug)]
 pub struct Diagnostic {
+    /// 1 基行号。
     pub line: usize,
+    /// 1 基列号。
     pub col: usize,
+    /// 可读的错误说明。
     pub message: String,
 }
 
@@ -76,9 +94,13 @@ impl Diagnostic {
 /// `token_count` 有效 Token 数（不含注释/换行/缩进等），`symbol_table` 符号表。
 #[derive(Clone, Debug, Default)]
 pub struct FrontendOutput {
+    /// 完整 Token 流，末尾始终含一个 `Eof`。
     pub tokens: Vec<Token>,
+    /// 源码行数（空源码按 1 行计）。
     pub line_count: usize,
+    /// 有效 Token 数，不含注释、换行、缩进与 EOF。
     pub token_count: usize,
+    /// 符号与作用域绑定表；关闭符号分析时为空表。
     pub symbol_table: SymbolTable,
 }
 
@@ -131,8 +153,11 @@ impl Lexer {
     }
 
     /// 查看下一个字符但不移动游标（用于识别三引号、双字符运算符等）。
+    ///
+    /// 用 `checked_add` 避免游标逼近 `usize::MAX` 时发生整数溢出；
+    /// 越界一律返回 `None`，不会触发索引 panic。
     fn peek2(&self) -> Option<char> {
-        self.chars.get(self.pos + 1).copied()
+        self.pos.checked_add(1).and_then(|idx| self.chars.get(idx)).copied()
     }
 
     /// 消费并返回当前字符，同时更新行列（换行时列归 1）。
@@ -159,9 +184,10 @@ impl Lexer {
 
     /// 判断当前行剩余部分是否为空白或注释行（这类行不产生缩进 Token）。
     fn line_is_blank_or_comment(&self) -> bool {
+        // 逐字符用 `get` 访问，遇到换行/非空白即判定，文件末尾视为空白行。
         let mut i = self.pos;
         while i < self.chars.len() {
-            let c = self.chars[i];
+            let Some(&c) = self.chars.get(i) else { break };
             if c == '\n' {
                 return true;
             }
@@ -196,7 +222,8 @@ impl Lexer {
                 col: width + 1,
             });
         } else if width < top {
-            while self.indents.len() > 1 && width < *self.indents.last().unwrap() {
+            // 栈深大于 1 保证存在外层缩进；用 `is_some_and` 避免直接解包栈顶。
+            while self.indents.len() > 1 && self.indents.last().is_some_and(|outer| width < *outer) {
                 self.indents.pop();
                 tokens.push(Token {
                     kind: TokenKind::Dedent,
@@ -214,50 +241,58 @@ impl Lexer {
     /// 读取一个字符串字面量（含前缀 `r`/`b`/`f` 与三引号形式）。
     ///
     /// `prefix` 为已消费的字母前缀。返回对应的 `String`/`FStr` Token；
-    /// 未闭合字符串（含 EOF）时返回起始位置上的诊断。
+    /// 未闭合字符串（含 EOF）时返回起始位置上的诊断，任何游标越界都转为诊断而非 panic。
     fn read_string(&mut self, prefix: String) -> Result<Token, Diagnostic> {
         let start_line = self.line;
         let start_col = self.col;
-        let quote = self.peek().unwrap();
+        let unclosed = || Diagnostic {
+            line: start_line,
+            col: start_col,
+            message: "未闭合的字符串字面量".into(),
+        };
+        let quote = self.peek().ok_or_else(unclosed)?;
         let triple = self.peek2() == Some(quote);
         // raw 字符串不处理反斜杠转义，f 字符串单独归类为 FStr。
         let raw = prefix.to_ascii_lowercase().contains('r');
         let is_f = prefix.to_ascii_lowercase().contains('f');
+        // 消费开引号（三引号消费三次），同时把前缀与开引号原样记入词素。
         if triple {
             self.bump();
             self.bump();
         }
-        self.bump(); // opening quote
+        self.bump();
         let mut body = prefix.clone();
         body.push(quote);
         if triple {
             body.push(quote);
         }
         loop {
-            if self.eof() {
-                return Err(Diagnostic {
-                    line: start_line,
-                    col: start_col,
-                    message: "未闭合的字符串字面量".into(),
-                });
-            }
-            let c = self.bump().unwrap();
+            // 每次读取前检查 EOF，保证下面的 bump 一定有字符可返回。
+            let c = match self.bump() {
+                Some(c) => c,
+                None => return Err(unclosed()),
+            };
             body.push(c);
             // 非 raw 字符串中反斜杠转义下一个字符，避免误把 `\"` 当结束引号。
-            if c == '\\' && !raw && !self.eof() {
-                body.push(self.bump().unwrap());
-                continue;
+            if c == '\\' && !raw {
+                if let Some(next) = self.bump() {
+                    body.push(next);
+                    continue;
+                }
+                return Err(unclosed());
             }
             if c == quote {
                 // 三引号需连续三个相同引号才闭合。
-                if triple {
-                    if self.peek() == Some(quote) && self.peek2() == Some(quote) {
-                        body.push(self.bump().unwrap());
-                        body.push(self.bump().unwrap());
+                if !triple {
+                    break;
+                }
+                if self.peek() == Some(quote) && self.peek2() == Some(quote) {
+                    if let (Some(q1), Some(q2)) = (self.bump(), self.bump()) {
+                        body.push(q1);
+                        body.push(q2);
                         break;
                     }
-                } else {
-                    break;
+                    return Err(unclosed());
                 }
             }
         }
@@ -276,6 +311,9 @@ impl Lexer {
 /// 数字、字符串与运算符（含多字符运算符）。括号不匹配等词法错误记入诊断，
 /// 但不中断扫描，便于一次报告多个问题。末尾补 `Eof` Token 并闭合所有缩进。
 pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
+    // 扫描循环的优先级：行首缩进 -> 空白/续行 -> 注释与换行 ->
+    // 标识符或前缀字符串 -> 数字 -> 普通字符串 -> 多字符运算符。
+    // 所有读字符操作都走 `peek`/`bump` 的 Option 分支，源码再短也不会越界。
     let mut lx = Lexer::new(source);
     let mut tokens = Vec::new();
     let mut errors = Vec::new();
@@ -285,10 +323,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         if lx.col == 1 && lx.depth == 0 {
             lx.handle_indent(&mut tokens, &mut errors);
         }
-        if lx.eof() {
-            break;
-        }
-        let c = lx.peek().unwrap();
+        let Some(c) = lx.peek() else { break };
         let (line, col) = (lx.line, lx.col);
 
         if c == ' ' || c == '\t' || c == '\r' {
@@ -303,8 +338,11 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         }
         if c == '#' {
             let mut text = String::new();
+            // 注释延伸到行尾或文件末尾，逐字符安全消费。
             while !lx.eof() && lx.peek() != Some('\n') {
-                text.push(lx.bump().unwrap());
+                if let Some(ch) = lx.bump() {
+                    text.push(ch);
+                }
             }
             tokens.push(Token { kind: TokenKind::Comment, text, line, col });
             continue;
@@ -319,7 +357,7 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             let mut probe = lx.pos;
             // 先探测最多 3 个字母的字符串前缀（r/u/b/f 的组合），再决定是否按字符串解析。
             while probe < lx.chars.len() && prefix.len() < 3 {
-                let ch = lx.chars[probe];
+                let Some(&ch) = lx.chars.get(probe) else { break };
                 if matches!(ch, 'r' | 'R' | 'u' | 'U' | 'b' | 'B' | 'f' | 'F') {
                     prefix.push(ch);
                     probe += 1;
@@ -339,10 +377,11 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
             }
             let mut text = String::new();
             while let Some(ch) = lx.peek() {
-                if ch.is_alphanumeric() || ch == '_' {
-                    text.push(lx.bump().unwrap());
-                } else {
+                if !(ch.is_alphanumeric() || ch == '_') {
                     break;
+                }
+                if let Some(ch) = lx.bump() {
+                    text.push(ch);
                 }
             }
             let kind = if KEYWORDS.contains(&text.as_str()) { TokenKind::Kw } else { TokenKind::Ident };
@@ -353,15 +392,14 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         if c.is_ascii_digit() || (c == '.' && lx.peek2().map(|n| n.is_ascii_digit()).unwrap_or(false)) {
             let mut text = String::new();
             while let Some(ch) = lx.peek() {
-                if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' {
-                    text.push(lx.bump().unwrap());
-                } else if matches!(ch, '+' | '-')
-                    && text.chars().last().map(|p| p == 'e' || p == 'E').unwrap_or(false)
-                {
-                    // 科学计数法的指数符号（如 1e-3）属于同一个数字 Token。
-                    text.push(lx.bump().unwrap());
-                } else {
+                let exponent_sign = matches!(ch, '+' | '-')
+                    && text.chars().last().is_some_and(|p| p == 'e' || p == 'E');
+                if !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || exponent_sign) {
                     break;
+                }
+                // 科学计数法的指数符号（如 1e-3）属于同一个数字 Token。
+                if let Some(ch) = lx.bump() {
+                    text.push(ch);
                 }
             }
             tokens.push(Token { kind: TokenKind::Num, text, line, col });
@@ -379,7 +417,11 @@ pub fn lex(source: &str) -> (Vec<Token>, Vec<Diagnostic>) {
         // 优先匹配最长的多字符运算符，避免把 `**=` 拆成多个 `*`。
         for candidate in MULTI_OPS {
             let candidate_chars: Vec<char> = candidate.chars().collect();
-            if lx.chars[lx.pos..].iter().take(candidate_chars.len()).copied().eq(candidate_chars) {
+            let matches = lx
+                .chars
+                .get(lx.pos..)
+                .is_some_and(|tail| tail.iter().take(candidate_chars.len()).copied().eq(candidate_chars));
+            if matches {
                 op = candidate.to_string();
                 break;
             }

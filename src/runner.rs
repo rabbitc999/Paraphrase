@@ -12,19 +12,28 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 /// `files` 写入的文件路径，`error` 为流程性错误。
 #[derive(Debug, Clone, Default)]
 pub struct BuildOutcome {
+    /// 写入与语法检查是否全部通过。
     pub ok: bool,
+    /// 汇总的语法检查日志，空串表示通过。
     pub log: String,
+    /// 已写入的相对文件路径列表。
     pub files: Vec<String>,
+    /// 流程性错误（建目录、写文件或无法启动解释器）。
     pub error: Option<String>,
 }
 
 /// 一次程序运行的结果：退出码、stdout/stderr、是否超时以及启动/等待错误。
 #[derive(Debug, Clone, Default)]
 pub struct RunOutcome {
+    /// 进程退出码；被信号杀死或未能启动时为 `None`。
     pub exit_code: Option<i32>,
+    /// 归一化前的标准输出。
     pub stdout: String,
+    /// 归一化前的标准错误。
     pub stderr: String,
+    /// 是否在超时后被主动终止。
     pub timed_out: bool,
+    /// 启动、管道或等待阶段的可诊断错误。
     pub error: Option<String>,
 }
 
@@ -55,9 +64,18 @@ pub async fn capture_with_timeout(
         });
     }
 
-    let mut out_pipe = child.stdout.take().expect("piped stdout");
-    let mut err_pipe = child.stderr.take().expect("piped stderr");
+    // 两条输出管道均已在上方显式配置；若仍缺失则返回可诊断错误，
+    // child 在 drop 时借助 kill_on_drop 自动终止，不留僵尸进程。
+    let mut out_pipe = match child.stdout.take() {
+        Some(pipe) => pipe,
+        None => return (None, String::new(), String::new(), false, Some("stdout was not piped".into())),
+    };
+    let mut err_pipe = match child.stderr.take() {
+        Some(pipe) => pipe,
+        None => return (None, String::new(), String::new(), false, Some("stderr was not piped".into())),
+    };
     // 并发读空 stdout/stderr，防止管道缓冲区写满导致子进程卡死。
+    // 两个读取任务在进程结束后 join；即使 join 失败也只用空串兜底，不影响返回类型。
     let out_task = tokio::spawn(async move {
         let mut buf = Vec::new();
         let _ = out_pipe.read_to_end(&mut buf).await;

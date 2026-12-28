@@ -35,6 +35,8 @@ pub async fn run(
     // 记录源文件清单，便于事后核对本次运行用的是哪些输入文件。
     let _ = write_text(workdir.join("compiler_input.txt"), &files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>().join("\n"));
 
+    // 强制 UTF-8 输入输出并禁用 __pycache__：前者避免中文乱码影响比对，
+    // 后者减少临时运行目录污染；所有子进程都带超时并由 runner 统一回收。
     let mut cmd = tokio::process::Command::new(&cfg.python);
     cmd.arg("main.py")
         .current_dir(workdir)

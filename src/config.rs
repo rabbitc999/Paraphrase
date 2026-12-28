@@ -8,7 +8,9 @@ use toml::Value;
 /// 目标后端：`Python` 让 AI 生成 Python 代码，`Direct` 不调用 AI 直接运行源程序。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Backend {
+    /// 由 AI 重写 Python 代码并进入语法/测试/输出校验。
     Python,
+    /// 直接运行源程序，把权威输出当作结果。
     Direct,
 }
 
@@ -25,7 +27,9 @@ impl Backend {
 /// 产物组织方式：`Single` 单文件，`Project` 多文件工程。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
+    /// 单个 `main.py`，回复中只需一个 Python 代码块。
     Single,
+    /// 多文件工程，回复中每个代码块都需带相对路径标签。
     Project,
 }
 
@@ -42,39 +46,72 @@ impl Mode {
 /// 全局运行配置，由内置默认值、环境变量、config.toml 与 CLI 参数按优先级合并而成。
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// API 服务根地址，兼容已带 `/chat/completions` 后缀的写法。
     pub base_url: String,
+    /// 鉴权密钥，为空时由客户端返回可操作的配置错误。
     pub api_key: String,
+    /// 请求使用的模型名。
     pub model: String,
+    /// 采样温度，客户端会钳制到 `[0, 2]`。
     pub temperature: f32,
+    /// 最大生成 token 数，0 表示不限制。
     pub max_tokens: u32,
+    /// 模型上下文窗口大小，用于裁剪多轮纠错历史。
     pub context_window: u32,
+    /// 是否开启 DeepSeek 风格的思维链输出。
     pub thinking: bool,
+    /// 单次 API 请求超时秒数。
     pub api_timeout_secs: u64,
+    /// 最大纠错重试次数，总尝试次数为 `1 + max_retries`。
     pub max_retries: u32,
+    /// 本地 Python 子进程运行超时秒数。
     pub run_timeout_secs: u64,
+    /// 是否要求回复中包含 `tests` 测试块。
     pub tests_required: bool,
+    /// `tests` 块中最少测试用例数。
     pub tests_min: usize,
+    /// `tests` 块中最多测试用例数。
     pub tests_max: usize,
+    /// 是否执行程序内嵌的 `--self-test` 自测入口。
     pub tests_embedded: bool,
+    /// 是否把测试期望输出与源程序 Oracle 输出核对。
     pub check_against_oracle: bool,
+    /// 目标后端：AI 生成代码或直接运行源程序。
     pub backend: Backend,
+    /// 产物组织方式：单文件或多文件工程。
     pub mode: Mode,
+    /// 本机 Python 解释器路径，同时用于文法门禁与程序运行。
     pub python: String,
+    /// 工程模式最少源文件数。
     pub min_project_files: usize,
+    /// 是否先运行源程序取得权威输出并注入请求。
     pub oracle: bool,
+    /// 单文件 Python 后端的系统提示词路径。
     pub prompt_python_single: String,
+    /// 多文件工程后端的系统提示词路径。
     pub prompt_python_project: String,
+    /// direct 后端的系统提示词路径。
     pub prompt_direct: String,
+    /// 是否在系统消息中注入运行时上下文事实。
     pub runtime_context: bool,
+    /// 是否解析本地导入模块并注入模块章节。
     pub modules_enabled: bool,
+    /// Python 标准库核心 API 速查表路径。
     pub core_api: String,
+    /// 本地模块搜索路径列表。
     pub module_paths: Vec<String>,
+    /// 是否开启名字绑定与作用域分析。
     pub symbols_enabled: bool,
+    /// 实际加载的配置文件路径。
     pub config_path: PathBuf,
+    /// 项目根目录，用于解析相对路径。
     pub root: PathBuf,
+    /// 批量报告的输出根目录覆盖值。
     pub out: String,
+    /// 外部回复校验时使用的模型标签。
     #[allow(dead_code)]
     pub label: String,
+    /// `--max-attempts` 显式指定的总尝试次数。
     pub max_attempts_override: Option<u32>,
 }
 
@@ -124,7 +161,10 @@ impl Config {
         if chars.len() <= 8 {
             return "*".repeat(chars.len());
         }
-        format!("{}...{}", chars[..4].iter().collect::<String>(), chars[chars.len() - 4..].iter().collect::<String>())
+        // 用迭代器取首尾各 4 个字符，避免切片下标越界。
+        let head: String = chars.iter().take(4).collect();
+        let tail: String = chars.iter().skip(chars.len() - 4).collect();
+        format!("{head}...{tail}")
     }
 
     /// 返回一行式配置摘要，供命令行打印；密钥经 `masked_key` 打码。
@@ -331,8 +371,10 @@ pub fn load(flags: &HashMap<String, String>) -> Result<Config> {
         deep_merge(&mut root, parsed);
     }
 
-    // 环境变量覆盖（在 CLI 之前应用）。PARAPHRASE_* 为规范前缀，
-    // 旧 REPEAT_* / AI_REPLY_* 作为向后兼容的回退保留。
+    // 配置合并分四层，后层只覆盖显式提供的键，不整体替换先前的表：
+    // 内置默认值 < config.toml < 环境变量 < 命令行参数。
+    // 环境变量按“旧别名在前、规范前缀在后”的顺序应用，使 PARAPHRASE_* 优先；
+    // 命令行参数最后应用，拥有最高优先级。
     for (env_key, section, key) in [
         ("REPEAT_API_KEY", "api", "api_key"),
         ("AI_REPLY_API_KEY", "api", "api_key"),
